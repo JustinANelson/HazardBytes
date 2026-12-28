@@ -4,6 +4,7 @@
 #include "hb/disk/startup.hpp"
 #include "hb/disk/triage.hpp"
 #include "hb/portable.hpp"
+#include "hb/version.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -27,7 +28,7 @@ const char* method_label(hb::disk::ScanMethod m) {
 
 int main(int argc, char** argv) {
     constexpr const char* kAppName = "Sweep";
-    constexpr const char* kVersion = "0.4.0";
+    constexpr const char* kVersion = hb::kVersion;
 
     const bool portable = hb::is_portable_mode(argc, argv);
     bool show_top_files = false;

@@ -132,7 +132,7 @@ bool download_winhttp(const std::string& url,
     }
 
     const std::wstring target = std::wstring(path) + std::wstring(extra);
-    HINTERNET hSession = WinHttpOpen(L"HazardBytesToolbox/0.4",
+    HINTERNET hSession = WinHttpOpen(L"HazardBytesToolbox/0.1.0-alpha.1",
                                      WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);

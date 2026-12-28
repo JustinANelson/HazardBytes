@@ -15,8 +15,8 @@ Free, open-source, fast, low-memory utilities built in C++20 for Windows first, 
      - **Cleanup** — Safe, preview-first cache & temp cleaner (Windows Temp, Crash Dumps, `thumbcache_*`, GPU shader caches, cache-only browser caches, optional dev caches, Recycle Bin).
      - **Startup & Autorun Auditor** — Inspects Registry `Run`/`RunOnce`, Startup folders, and non-Microsoft Scheduled Tasks with offline Authenticode verification, missing/suspicious target flags, and non-destructive `StartupApproved` Enable/Disable toggles (synced with Task Manager).
      - **Offline File Triage** — On-demand SHA-256 + offline Authenticode / Windows catalog signature check (never uploads files).
-2. **HazardBytes PDF Reader** (`apps/pdf_reader`)
-   - Lightweight offline PDFium-backed reader with essential page tools (rotate, merge, split, annotate).
+2. **HazardBytes PDF** (`apps/pdf_reader` — `hb_pdf.exe`)
+   - Fast PDFium-backed (Apache-2.0) viewer & construction-document markup tool: copy/paste high-DPI detail sections over drawings, comments, editable text boxes, highlights, boxes, arrows, freehand ink, full-document search, and embedded + custom sheet bookmarks (`.hbmarks`).
 
 *Anything requiring a 24/7 resident background service remains separate from Sweep.*
 

@@ -23,6 +23,7 @@ struct AppCatalogEntry {
     std::string version;
     std::string tagline;
     std::string exe_name;
+    std::vector<std::string> extra_files; // Companion DLLs/assets packaged alongside exe_name (e.g. pdfium.dll)
     std::string download_url;
     std::string sha256;
     std::uint64_t size_hint_bytes = 0;
@@ -36,11 +37,16 @@ struct EphemeralRunResult {
 };
 
 std::vector<AppCatalogEntry> default_catalog();
+std::string derive_sibling_url(std::string_view base_url, std::string_view filename);
 std::filesystem::path managed_app_dir(const std::string& app_id, bool portable);
 std::filesystem::path find_local_app_exe(const AppCatalogEntry& app,
                                          const std::filesystem::path& toolbox_dir,
                                          bool portable,
                                          const std::filesystem::path& custom_repo_dir = {});
+DownloadResult download_app_with_deps(const AppCatalogEntry& app,
+                                      const std::filesystem::path& dest_dir,
+                                      std::atomic<bool>* cancel_flag = nullptr,
+                                      DownloadProgress* progress = nullptr);
 bool launch_process(const std::filesystem::path& exe_path,
                     const std::string& args,
                     bool wait_for_exit = false,

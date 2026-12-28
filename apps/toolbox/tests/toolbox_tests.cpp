@@ -58,6 +58,30 @@ int main() {
         const auto found = hb::toolbox::find_local_app_exe(entry, tmp / "nonexistent", true, tmp);
         CHECK(found == src);
 
+        // 4. download_app_with_deps packages companion dependency alongside executable
+        const auto dep_src = tmp / "pdfium.dll";
+        {
+            std::ofstream out(dep_src, std::ios::binary);
+            out << "fake-dll";
+        }
+        hb::toolbox::AppCatalogEntry pkg{};
+        pkg.id = "pdf_demo";
+        pkg.name = "PDF Demo";
+        pkg.exe_name = "source.bin";
+        pkg.extra_files = {"pdfium.dll"};
+        pkg.download_url = src.string();
+        pkg.sha256 = abc_sha;
+
+        const auto pkg_dest = tmp / "installed_pdf";
+        const auto pkg_res = hb::toolbox::download_app_with_deps(pkg, pkg_dest);
+        CHECK(pkg_res.ok);
+        CHECK(std::filesystem::exists(pkg_dest / "source.bin", ec));
+        CHECK(std::filesystem::exists(pkg_dest / "pdfium.dll", ec));
+        CHECK(hb::toolbox::derive_sibling_url(
+                  "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_pdf.exe",
+                  "pdfium.dll") ==
+              "https://github.com/JustinANelson/HazardBytes/releases/latest/download/pdfium.dll");
+
         std::filesystem::remove_all(tmp, ec);
     }
 

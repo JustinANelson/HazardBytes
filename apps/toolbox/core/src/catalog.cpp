@@ -1,5 +1,6 @@
 #include "hb/toolbox/catalog.hpp"
 #include "hb/portable.hpp"
+#include "hb/version.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -45,26 +46,38 @@ std::vector<AppCatalogEntry> default_catalog() {
         AppCatalogEntry{
             "sweep",
             "HazardBytes Sweep",
-            "0.4.0",
+            hb::kVersion,
             "Fast NTFS MFT disk analyzer, treemap, stale/top files, SHA-256 duplicates, safe cache cleanup, startup auditor & offline file triage.",
             "hb_sweep.exe",
+            {},
             "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_sweep.exe",
             "",
-            4919296,
+            4923904,
             false,
         },
         AppCatalogEntry{
             "pdf_reader",
-            "HazardBytes PDF Reader",
-            "Planned",
-            "Lightweight offline PDFium-backed reader with fast zoom/pan, rotate, merge, split, and clean annotations — zero cloud nags.",
+            "HazardBytes PDF",
+            hb::kVersion,
+            "Fast PDFium-backed viewer & construction-doc markup tool: copy/paste sections over drawings, comments, add text, redlines, search & bookmarks.",
             "hb_pdf.exe",
+            {"pdfium.dll"},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_pdf.exe",
             "",
-            "",
-            0,
-            true,
+            4587008 + 7876608,
+            false,
         },
     };
+}
+
+std::string derive_sibling_url(std::string_view base_url, std::string_view filename) {
+    const std::size_t slash = base_url.find_last_of("/\\");
+    if (slash == std::string_view::npos) {
+        return std::string(filename);
+    }
+    std::string out(base_url.substr(0, slash + 1));
+    out.append(filename.data(), filename.size());
+    return out;
 }
 
 std::filesystem::path managed_app_dir(const std::string& app_id, bool portable) {
@@ -100,6 +113,44 @@ std::filesystem::path find_local_app_exe(const AppCatalogEntry& app,
         }
     }
     return {};
+}
+
+DownloadResult download_app_with_deps(const AppCatalogEntry& app,
+                                      const std::filesystem::path& dest_dir,
+                                      std::atomic<bool>* cancel_flag,
+                                      DownloadProgress* progress) {
+    DownloadResult res{};
+    if (app.download_url.empty() || app.exe_name.empty()) {
+        res.error = "No download URL configured for " + app.name + ".";
+        return res;
+    }
+
+    const std::filesystem::path exe_dest = dest_dir / app.exe_name;
+    res = download_file_verified(app.download_url, exe_dest, app.sha256, cancel_flag, progress);
+    if (!res.ok) {
+        return res;
+    }
+
+    // Download every companion runtime dependency (e.g. pdfium.dll) into the same folder.
+    std::vector<std::filesystem::path> fetched_deps;
+    for (const std::string& dep : app.extra_files) {
+        const std::string dep_url = derive_sibling_url(app.download_url, dep);
+        const std::filesystem::path dep_dest = dest_dir / dep;
+        const DownloadResult dep_res = download_file_verified(dep_url, dep_dest, {}, cancel_flag, progress);
+        if (!dep_res.ok) {
+            std::error_code ec;
+            std::filesystem::remove(exe_dest, ec);
+            for (const auto& prev : fetched_deps) {
+                std::filesystem::remove(prev, ec);
+            }
+            DownloadResult fail{};
+            fail.error = "Failed to fetch dependency " + dep + ": " + dep_res.error;
+            return fail;
+        }
+        fetched_deps.push_back(dep_dest);
+    }
+
+    return res;
 }
 
 bool launch_process(const std::filesystem::path& exe_path,
@@ -174,8 +225,8 @@ EphemeralRunResult run_once_ephemeral(const AppCatalogEntry& app,
         return res;
     }
 
-    const std::filesystem::path staged_exe = stage_dir / app.exe_name;
-    const std::string src = !source_exe_or_empty.empty() ? source_exe_or_empty.string() : url_fallback;
+    const bool using_local = !source_exe_or_empty.empty();
+    const std::string src = using_local ? source_exe_or_empty.string() : url_fallback;
     if (src.empty()) {
         std::filesystem::remove_all(stage_dir, ec);
         res.cleaned_up = true;
@@ -183,6 +234,7 @@ EphemeralRunResult run_once_ephemeral(const AppCatalogEntry& app,
         return res;
     }
 
+    const std::filesystem::path staged_exe = stage_dir / app.exe_name;
     const auto dl = download_file_verified(src, staged_exe, expected_sha256, cancel_flag, progress);
     if (!dl.ok) {
         std::filesystem::remove_all(stage_dir, ec);
@@ -191,10 +243,23 @@ EphemeralRunResult run_once_ephemeral(const AppCatalogEntry& app,
         return res;
     }
 
+    // Stage companion dependencies (e.g. pdfium.dll) alongside the ephemeral executable.
+    for (const std::string& dep : app.extra_files) {
+        const std::string dep_src = using_local
+                                        ? (source_exe_or_empty.parent_path() / dep).string()
+                                        : derive_sibling_url(src, dep);
+        const auto dep_dl = download_file_verified(dep_src, stage_dir / dep, {}, cancel_flag, progress);
+        if (!dep_dl.ok) {
+            std::filesystem::remove_all(stage_dir, ec);
+            res.cleaned_up = true;
+            res.error = "Missing companion dependency " + dep + ": " + dep_dl.error;
+            return res;
+        }
+    }
+
     const std::string launch_args = extra_args.empty() ? "--portable" : ("--portable " + extra_args);
     res.launched = launch_process(staged_exe, launch_args, true, &res.error);
 
-    // Wait briefly / clean up the entire ephemeral directory including portable config.
     std::filesystem::remove_all(stage_dir, ec);
     res.cleaned_up = !std::filesystem::exists(stage_dir, ec);
     return res;

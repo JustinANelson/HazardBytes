@@ -5,6 +5,7 @@
 #include "hb/disk/triage.hpp"
 #include "hb/hash.hpp"
 #include "hb/portable.hpp"
+#include "hb/version.hpp"
 #include "hb/toolbox/catalog.hpp"
 #include "hb/toolbox/downloader.hpp"
 #include "hb/ui/platform.hpp"
@@ -93,14 +94,15 @@ struct AppJobState {
         }
         running.store(true, std::memory_order_release);
 
-        const auto dest = hb::toolbox::managed_app_dir(app.id, portable) / app.exe_name;
-        worker = std::thread([this, app, dest]() {
-            const auto res = hb::toolbox::download_file_verified(
-                app.download_url, dest, app.sha256, &cancel_flag, &progress);
+        const auto dest_dir = hb::toolbox::managed_app_dir(app.id, portable);
+        worker = std::thread([this, app, dest_dir]() {
+            const auto res = hb::toolbox::download_app_with_deps(
+                app, dest_dir, &cancel_flag, &progress);
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 done_msg = res.ok
-                               ? ("Downloaded & verified " + app.name)
+                               ? ("Downloaded & verified " + app.name +
+                                  (app.extra_files.empty() ? "" : " (+ dependencies)"))
                                : ("Download failed: " + res.error);
                 has_done_msg = true;
                 status_text.clear();
@@ -476,7 +478,7 @@ int main(int argc, char** argv) {
         {
             ImGui::Text("HazardBytes Toolbox");
             ImGui::SameLine();
-            ImGui::TextDisabled("v0.5.0  ·  Launcher, Verified Downloader & Zero-Install Quick Run");
+            ImGui::TextDisabled("v%s  ·  Launcher, Verified Downloader & Zero-Install Quick Run", hb::kVersion);
             const float right_w = app.portable ? 128.0f : 56.0f;
             const float cx = ImGui::GetWindowContentRegionMax().x - right_w;
             if (cx > ImGui::GetCursorPosX()) ImGui::SameLine(cx);
