@@ -1,0 +1,57 @@
+#pragma once
+
+#include "hb/toolbox/downloader.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace hb::toolbox {
+
+enum class AppStatus : std::uint8_t {
+    AvailableLocal = 0,
+    Downloadable = 1,
+    ComingSoon = 2,
+};
+
+struct AppCatalogEntry {
+    std::string id;
+    std::string name;
+    std::string version;
+    std::string tagline;
+    std::string exe_name;
+    std::string download_url;
+    std::string sha256;
+    std::uint64_t size_hint_bytes = 0;
+    bool coming_soon = false;
+};
+
+struct EphemeralRunResult {
+    bool launched = false;
+    bool cleaned_up = false;
+    std::string error;
+};
+
+std::vector<AppCatalogEntry> default_catalog();
+std::filesystem::path managed_app_dir(const std::string& app_id, bool portable);
+std::filesystem::path find_local_app_exe(const AppCatalogEntry& app,
+                                         const std::filesystem::path& toolbox_dir,
+                                         bool portable,
+                                         const std::filesystem::path& custom_repo_dir = {});
+bool launch_process(const std::filesystem::path& exe_path,
+                    const std::string& args,
+                    bool wait_for_exit = false,
+                    std::string* error_out = nullptr);
+
+EphemeralRunResult run_once_ephemeral(const AppCatalogEntry& app,
+                                      const std::filesystem::path& source_exe_or_empty,
+                                      const std::string& url_fallback,
+                                      std::string_view expected_sha256,
+                                      const std::string& extra_args,
+                                      std::atomic<bool>* cancel_flag = nullptr,
+                                      DownloadProgress* progress = nullptr);
+
+} // namespace hb::toolbox
