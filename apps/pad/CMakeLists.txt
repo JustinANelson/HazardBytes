@@ -8,6 +8,7 @@ else()
     add_executable(hb_pad src/main_gui.cpp)
 endif()
 target_link_libraries(hb_pad PRIVATE hb_pad_core hb_ui hb_common)
+hb_apply_win32_resources(hb_pad "HazardBytes Pad" "Offline Markdown notes, checklists & snippet library")
 
 add_executable(hb_pad_tests tests/pad_tests.cpp)
 target_link_libraries(hb_pad_tests PRIVATE hb_pad_core hb_common)

@@ -5,6 +5,7 @@
 #include "hb/disk/triage.hpp"
 #include "hb/hash.hpp"
 #include "hb/portable.hpp"
+#include "hb/prefs.hpp"
 #include "hb/version.hpp"
 #include "hb/toolbox/catalog.hpp"
 #include "hb/toolbox/downloader.hpp"
@@ -20,12 +21,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -68,12 +73,67 @@ std::string format_count(std::uint64_t n) {
     return out;
 }
 
+struct CustomTool {
+    std::string name;
+    std::filesystem::path path;
+};
+
+std::vector<CustomTool> parse_custom_tools(std::string_view raw) {
+    std::vector<CustomTool> out;
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+        const std::size_t semi = raw.find(';', pos);
+        const std::string_view item = (semi == std::string_view::npos) ? raw.substr(pos) : raw.substr(pos, semi - pos);
+        const std::size_t pipe = item.find('|');
+        if (pipe != std::string_view::npos && pipe > 0 && pipe + 1 < item.size()) {
+            out.push_back(CustomTool{std::string(item.substr(0, pipe)),
+                                     fs_path_from_utf8(item.substr(pipe + 1))});
+        }
+        if (semi == std::string_view::npos) break;
+        pos = semi + 1;
+    }
+    return out;
+}
+
+std::string serialize_custom_tools(const std::vector<CustomTool>& tools) {
+    std::string out;
+    for (std::size_t i = 0; i < tools.size(); ++i) {
+        if (i > 0) out.push_back(';');
+        std::string safe_name = tools[i].name;
+        for (char& c : safe_name) if (c == '|' || c == ';') c = '_';
+        out += safe_name;
+        out.push_back('|');
+        out += tools[i].path.string();
+    }
+    return out;
+}
+
+std::unordered_map<std::string, std::string> load_local_sha256sums(const std::filesystem::path& custom_repo,
+                                                                   const std::filesystem::path& exe_dir) {
+    for (const auto& dir : {custom_repo, exe_dir}) {
+        if (dir.empty()) continue;
+        const auto sums_path = dir / "SHA256SUMS.txt";
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(sums_path, ec) || ec) continue;
+        std::ifstream in(sums_path, std::ios::binary);
+        if (!in) continue;
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        auto parsed = hb::toolbox::parse_sha256sums(ss.str());
+        if (!parsed.empty()) return parsed;
+    }
+    return {};
+}
+
 struct AppJobState {
     std::atomic<bool> running{false};
     std::atomic<bool> cancel_flag{false};
+    std::atomic<int> batch_done{0};
+    std::atomic<int> batch_total{0};
     hb::toolbox::DownloadProgress progress;
     std::mutex mutex;
     std::string status_text;
+    std::string batch_current_app;
     bool has_done_msg = false;
     std::string done_msg;
     std::thread worker;
@@ -105,6 +165,80 @@ struct AppJobState {
                                ? ("Downloaded & verified " + app.name +
                                   (app.extra_files.empty() ? "" : " (+ dependencies)"))
                                : ("Download failed: " + res.error);
+                has_done_msg = true;
+                status_text.clear();
+            }
+            running.store(false, std::memory_order_release);
+        });
+    }
+
+    void start_update_all(const std::vector<hb::toolbox::AppCatalogEntry>& entries, bool portable) {
+        if (running.load()) return;
+        if (worker.joinable()) worker.join();
+        cancel_flag.store(false, std::memory_order_relaxed);
+        batch_done.store(0, std::memory_order_relaxed);
+        batch_total.store(static_cast<int>(entries.size()), std::memory_order_relaxed);
+        progress.reset();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            status_text = "Updating " + std::to_string(entries.size()) + " app(s)...";
+            batch_current_app.clear();
+            has_done_msg = false;
+        }
+        running.store(true, std::memory_order_release);
+        worker = std::thread([this, entries, portable]() {
+            int ok_cnt = 0;
+            std::string last_err;
+            for (std::size_t idx = 0; idx < entries.size(); ++idx) {
+                const auto& entry = entries[idx];
+                if (cancel_flag.load(std::memory_order_relaxed)) break;
+                progress.reset();
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    batch_current_app = entry.name;
+                    status_text = "Updating " + std::to_string(idx + 1) + "/" +
+                                  std::to_string(entries.size()) + ": " + entry.name + "...";
+                }
+                const auto dest_dir = hb::toolbox::managed_app_dir(entry.id, portable);
+                const auto res = hb::toolbox::download_app_with_deps(entry, dest_dir, &cancel_flag, &progress);
+                if (res.ok) ++ok_cnt;
+                else last_err = entry.name + ": " + res.error;
+                batch_done.store(static_cast<int>(idx + 1), std::memory_order_relaxed);
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                batch_total.store(0, std::memory_order_relaxed);
+                batch_current_app.clear();
+                done_msg = "Updated " + std::to_string(ok_cnt) + "/" + std::to_string(entries.size()) + " app(s)" +
+                           (last_err.empty() ? "." : (" (" + last_err + ")"));
+                has_done_msg = true;
+                status_text.clear();
+            }
+            running.store(false, std::memory_order_release);
+        });
+    }
+
+    void start_self_update(const std::filesystem::path& current_exe, const std::string& url) {
+        if (running.load()) return;
+        if (worker.joinable()) worker.join();
+        cancel_flag.store(false, std::memory_order_relaxed);
+        progress.reset();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            status_text = "Self-updating HazardBytes Toolbox...";
+            has_done_msg = false;
+        }
+        running.store(true, std::memory_order_release);
+        worker = std::thread([this, current_exe, url]() {
+            const auto sums = hb::toolbox::fetch_sha256sums(hb::toolbox::derive_sibling_url(url, "SHA256SUMS.txt"));
+            const auto it = sums.find("hb_toolbox.exe");
+            const std::string expected = (it != sums.end()) ? it->second : std::string{};
+            std::string err;
+            const bool ok = hb::toolbox::self_update_executable(current_exe, url, expected, &err);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                done_msg = ok ? "Toolbox updated! Relaunch to use the new version."
+                              : ("Self-update failed: " + err);
                 has_done_msg = true;
                 status_text.clear();
             }
@@ -313,10 +447,21 @@ struct ToolboxState {
     std::string latest_tag;
     std::thread update_worker;
 
+    // Quick-launch palette (Ctrl+K), shortcuts (F1), and cached per-app versions
+    bool open_palette = false;
+    char palette_buf[128]{};
+    bool open_shortcuts = false;
+    std::vector<std::string> cached_versions;
+    std::vector<hb::toolbox::VerifyState> cached_verify;
+    std::filesystem::path cached_repo_dir_for_ver;
+    bool versions_dirty = true;
+    std::vector<CustomTool> custom_tools;
+
     PendingPathPick repo_pick;
     PendingPathPick usb_kit_pick;
     PendingPathPick scan_folder_pick;
     PendingPathPick triage_file_pick;
+    PendingPathPick custom_tool_pick;
 
     std::string toast_msg;
     double toast_until = 0.0;
@@ -349,10 +494,27 @@ struct ToolboxState {
 } // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] && std::string_view(argv[i]) == "--version") {
+            std::printf("%s\n", hb::kVersion);
+            return 0;
+        }
+    }
+
     ToolboxState app;
     app.portable = hb::is_portable_mode(argc, argv);
     app.exe_dir = hb::get_executable_dir();
     app.catalog = hb::toolbox::default_catalog();
+    const std::filesystem::path self_exe = (argc > 0 && argv[0]) ? fs_path_from_utf8(argv[0]) : (app.exe_dir / "hb_toolbox.exe");
+    hb::toolbox::cleanup_stale_old_binary(self_exe);
+
+    const auto prefs_path = hb::resolve_config_dir("Toolbox", app.portable) / "prefs.ini";
+    hb::Prefs prefs;
+    prefs.load(prefs_path);
+    app.dark_theme = prefs.get_bool("dark_theme", true);
+    app.custom_tools = parse_custom_tools(prefs.get_string("custom_tools"));
+    const int init_w = std::clamp(prefs.get_int("win_w", 1120), 940, 2560);
+    const int init_h = std::clamp(prefs.get_int("win_h", 780), 660, 1600);
 
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         return 1;
@@ -363,6 +525,7 @@ int main(int argc, char** argv) {
     app.usb_kit_pick.wake_event = wake_evt;
     app.scan_folder_pick.wake_event = wake_evt;
     app.triage_file_pick.wake_event = wake_evt;
+    app.custom_tool_pick.wake_event = wake_evt;
 
     std::string title = "HazardBytes Toolbox";
     if (app.portable) title += " [Portable]";
@@ -376,7 +539,7 @@ int main(int argc, char** argv) {
     }
 
     SDL_Window* window = SDL_CreateWindow(
-        title.c_str(), 1120, 740, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        title.c_str(), init_w, init_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window == nullptr) {
         SDL_Quit();
         return 1;
@@ -415,17 +578,25 @@ int main(int argc, char** argv) {
         const bool clean_busy = app.quick_cleanup.running.load(std::memory_order_acquire);
         const bool startup_busy = app.quick_startup.running.load(std::memory_order_acquire);
         const bool triage_busy = app.quick_triage.running.load(std::memory_order_acquire);
-        const bool busy = job_busy || scan_busy || clean_busy || startup_busy || triage_busy;
+        const bool update_busy = app.update_checking.load(std::memory_order_acquire);
+        const bool busy = job_busy || scan_busy || clean_busy || startup_busy || triage_busy || update_busy;
+        const bool has_toast = !app.toast_msg.empty() && ImGui::GetTime() < app.toast_until;
 
         SDL_Event ev;
-        if (screenshot_path.empty()
-                ? SDL_WaitEventTimeout(&ev, (busy || idle_frames > 0) ? 16 : 250)
-                : SDL_PollEvent(&ev)) {
+        const bool got_ev = !screenshot_path.empty()
+                                ? SDL_PollEvent(&ev)
+                                : ((busy || idle_frames > 0 || has_toast)
+                                       ? SDL_WaitEventTimeout(&ev, (busy || idle_frames > 0) ? 16 : 250)
+                                       : SDL_WaitEvent(&ev));
+        if (got_ev) {
             do {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
                 if (ev.type == SDL_EVENT_QUIT) running = false;
                 else if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                          ev.window.windowID == SDL_GetWindowID(window)) running = false;
+                else if (ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+                    hb::ui::handle_dpi_scale_change(window, 15.0f);
+                }
                 needs_redraw = true;
                 idle_frames = 3;
             } while (SDL_PollEvent(&ev));
@@ -446,11 +617,30 @@ int main(int argc, char** argv) {
         }
         if (std::string kit_dir = take_pick(app.usb_kit_pick); !kit_dir.empty()) {
             const std::filesystem::path self_exe = argv[0] ? fs_path_from_utf8(argv[0]) : (app.exe_dir / "hb_toolbox.exe");
-            const auto r = hb::toolbox::export_offline_usb_kit(
-                app.catalog, self_exe, app.exe_dir, app.portable, app.custom_repo_dir, fs_path_from_utf8(kit_dir));
+            const std::filesystem::path dst_kit = fs_path_from_utf8(kit_dir);
+            auto r = hb::toolbox::export_offline_usb_kit(
+                app.catalog, self_exe, app.exe_dir, app.portable, app.custom_repo_dir, dst_kit);
+            int custom_copied = 0;
+            for (const auto& ct : app.custom_tools) {
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(ct.path, ec) && !ec) {
+                    const auto custom_dir = dst_kit / "custom_tools";
+                    std::filesystem::create_directories(custom_dir, ec);
+                    std::filesystem::copy_file(ct.path, custom_dir / ct.path.filename(),
+                                               std::filesystem::copy_options::overwrite_existing, ec);
+                    if (!ec) ++custom_copied;
+                }
+            }
+            r.files_copied += custom_copied;
             app.show_toast(r.ok
                                ? ("Exported Offline USB Kit (" + std::to_string(r.files_copied) + " files incl. portable.flag).")
                                : ("USB Kit export failed: " + r.error), 6.0);
+            needs_redraw = true;
+        }
+        if (std::string tool_path = take_pick(app.custom_tool_pick); !tool_path.empty()) {
+            const auto tp = fs_path_from_utf8(tool_path);
+            app.custom_tools.push_back(CustomTool{tp.stem().string(), tp});
+            app.show_toast("Added custom tool: " + tp.stem().string());
             needs_redraw = true;
         }
         {
@@ -522,6 +712,32 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F1)) {
+            app.open_shortcuts = true;
+            needs_redraw = true;
+        }
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_K)) {
+            app.open_palette = true;
+            app.palette_buf[0] = '\0';
+            needs_redraw = true;
+        }
+
+        if (app.versions_dirty || app.cached_repo_dir_for_ver != app.custom_repo_dir) {
+            app.cached_repo_dir_for_ver = app.custom_repo_dir;
+            app.cached_versions.assign(app.catalog.size(), "");
+            app.cached_verify.assign(app.catalog.size(), hb::toolbox::VerifyState::Unchecked);
+            const auto sums = load_local_sha256sums(app.custom_repo_dir, app.exe_dir);
+            for (std::size_t vi = 0; vi < app.catalog.size(); ++vi) {
+                const auto lex = hb::toolbox::find_local_app_exe(
+                    app.catalog[vi], app.exe_dir, app.portable, app.custom_repo_dir);
+                if (!lex.empty()) {
+                    app.cached_versions[vi] = hb::toolbox::read_exe_product_version(lex);
+                    app.cached_verify[vi] = hb::toolbox::verify_local_manifest(lex, sums);
+                }
+            }
+            app.versions_dirty = false;
+        }
+
         if (busy || was_busy) needs_redraw = true;
         was_busy = busy;
         if (!needs_redraw && idle_frames <= 0) continue;
@@ -585,6 +801,23 @@ int main(int argc, char** argv) {
                     hb::ui::draw_badge(is_new ? ("NEW: " + app.latest_tag).c_str() : "UP TO DATE",
                                        is_new ? hb::ui::kHazardAmber : hb::ui::ok_fg(app.dark_theme),
                                        app.dark_theme);
+                    if (is_new && !job_busy) {
+                        hb::ui::same_line_wrap(110.0f, 6.0f);
+                        if (ImGui::SmallButton("Update All")) {
+                            app.job.start_update_all(app.catalog, app.portable);
+                        }
+                        hb::ui::same_line_wrap(115.0f, 6.0f);
+                        if (ImGui::SmallButton("Update Toolbox")) {
+                            app.job.start_self_update(
+                                self_exe,
+                                "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_toolbox.exe");
+                        }
+                    }
+                }
+                hb::ui::same_line_wrap(92.0f, 8.0f);
+                if (ImGui::Button("Quick (Ctrl+K)")) {
+                    app.open_palette = true;
+                    app.palette_buf[0] = '\0';
                 }
 
                 if (job_busy) {
@@ -594,12 +827,19 @@ int main(int argc, char** argv) {
                         st = app.job.status_text;
                     }
                     ImGui::Spacing();
-                    ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "%s", st.c_str());
+                    ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme), "%s", st.c_str());
                     const std::uint64_t got = app.job.progress.bytes_received.load();
                     const std::uint64_t tot = app.job.progress.total_bytes.load();
-                    if (tot > 0) {
-                        ImGui::ProgressBar(static_cast<float>(static_cast<double>(got) / static_cast<double>(tot)),
-                                           ImVec2(320.0f, 14.0f));
+                    const int bdone = app.job.batch_done.load();
+                    const int btot = app.job.batch_total.load();
+                    const float file_frac = (tot > 0) ? static_cast<float>(static_cast<double>(got) / static_cast<double>(tot)) : 0.0f;
+                    if (btot > 0) {
+                        const float global_frac = std::clamp((static_cast<float>(bdone) + file_frac) / static_cast<float>(btot), 0.0f, 1.0f);
+                        char gbuf[64];
+                        std::snprintf(gbuf, sizeof(gbuf), "Overall %d/%d", bdone, btot);
+                        ImGui::ProgressBar(global_frac, ImVec2(360.0f, 16.0f), gbuf);
+                    } else if (tot > 0) {
+                        ImGui::ProgressBar(file_frac, ImVec2(320.0f, 14.0f));
                     }
                     ImGui::SameLine();
                     if (ImGui::SmallButton("Cancel")) app.job.cancel_flag.store(true);
@@ -607,7 +847,7 @@ int main(int argc, char** argv) {
 
                 ImGui::Spacing();
                 const float list_h = std::max(160.0f, ImGui::GetContentRegionAvail().y - status_h);
-                const float card_h = std::clamp((list_h - 28.0f) / 3.0f, 146.0f, 162.0f);
+                const float card_h = std::clamp((list_h - 32.0f) / 4.0f, 122.0f, 146.0f);
                 ImGui::BeginChild("AppCards", ImVec2(0.0f, list_h), false,
                                   ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
                 const auto& f = hb::ui::fonts();
@@ -645,7 +885,10 @@ int main(int argc, char** argv) {
                         if (f.bold) ImGui::PopFont();
                         ImGui::SameLine(0.0f, 8.0f);
                         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
-                        ImGui::TextDisabled("v%s", entry.version.c_str());
+                        const std::string& detected_ver = (i < app.cached_versions.size() && !app.cached_versions[i].empty())
+                                                              ? app.cached_versions[i]
+                                                              : entry.version;
+                        ImGui::TextDisabled("v%s", detected_ver.c_str());
 
                         const char* status_txt = "MISSING";
                         ImVec4 status_col = hb::ui::warn_fg(app.dark_theme);
@@ -653,11 +896,27 @@ int main(int argc, char** argv) {
                         else if (has_local)    { status_txt = "READY"; status_col = hb::ui::ok_fg(app.dark_theme); }
                         else if (has_remote)   { status_txt = "DOWNLOAD"; status_col = hb::ui::kHazardAmber; }
 
-                        const float badge_est_w = ImGui::CalcTextSize(status_txt).x + 14.0f;
+                        const hb::toolbox::VerifyState vst = (i < app.cached_verify.size())
+                                                                 ? app.cached_verify[i]
+                                                                 : hb::toolbox::VerifyState::Unchecked;
+                        const char* v_txt = (vst == hb::toolbox::VerifyState::Verified) ? "VERIFIED"
+                                          : (vst == hb::toolbox::VerifyState::Mismatch) ? "MISMATCH"
+                                          : nullptr;
+                        const float v_w = v_txt ? (ImGui::CalcTextSize(v_txt).x + 20.0f) : 0.0f;
+                        const float badge_est_w = ImGui::CalcTextSize(status_txt).x + 14.0f + v_w;
                         const float badge_x = ImGui::GetWindowContentRegionMax().x - badge_est_w;
                         if (badge_x > ImGui::GetCursorPosX()) ImGui::SameLine(badge_x);
                         else ImGui::SameLine();
                         ImGui::SetCursorPosY(12.0f);
+                        if (v_txt) {
+                            hb::ui::draw_badge(v_txt,
+                                               vst == hb::toolbox::VerifyState::Verified
+                                                   ? hb::ui::ok_fg(app.dark_theme)
+                                                   : hb::ui::err_fg(app.dark_theme),
+                                               app.dark_theme);
+                            ImGui::SameLine(0.0f, 6.0f);
+                            ImGui::SetCursorPosY(12.0f);
+                        }
                         hb::ui::draw_badge(status_txt, status_col, app.dark_theme);
 
                         ImGui::Spacing();
@@ -667,7 +926,7 @@ int main(int argc, char** argv) {
                         ImGui::PopStyleColor();
 
                         // Row 3: Monospace path / hint anchored near bottom above buttons
-                        ImGui::SetCursorPosY(card_h - 64.0f);
+                        ImGui::SetCursorPosY(card_h - 56.0f);
                         if (f.mono) ImGui::PushFont(f.mono);
                         if (has_local) {
                             ImGui::TextColored(hb::ui::muted_fg(app.dark_theme), "%s", local_exe.filename().string().c_str());
@@ -678,7 +937,7 @@ int main(int argc, char** argv) {
                         if (f.mono) ImGui::PopFont();
 
                         // Row 4: Action buttons anchored at card bottom
-                        ImGui::SetCursorPosY(card_h - 40.0f);
+                        ImGui::SetCursorPosY(card_h - 34.0f);
                         ImGui::BeginDisabled(!has_local || job_busy);
                         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(app_accent.x, app_accent.y, app_accent.z, app.dark_theme ? 0.22f : 0.20f));
                         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(app_accent.x, app_accent.y, app_accent.z, app.dark_theme ? 0.38f : 0.34f));
@@ -715,6 +974,65 @@ int main(int argc, char** argv) {
                         ImGui::PopStyleVar();
                         hb::ui::draw_card_accent_bar(card_pos, ImVec2(card_pos.x + card_w, card_pos.y + card_h), app_accent, 3.0f);
                         ImGui::PopID();
+                    }
+
+                    // Slot #6: Custom Portable Tool Slots (user-added standalone .exes)
+                    {
+                        if (app.catalog.size() % 2 == 0) ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(static_cast<int>(app.catalog.size() % 2));
+                        const ImVec2 card_pos = ImGui::GetCursorScreenPos();
+                        const float card_w = ImGui::GetContentRegionAvail().x;
+                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 11.0f));
+                        ImGui::BeginChild("CustomToolsCard", ImVec2(card_w, card_h), true,
+                                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                        if (f.mono) ImGui::PushFont(f.mono);
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+                        ImGui::TextColored(hb::ui::accent_fg(app_accent, app.dark_theme), "++");
+                        if (f.mono) ImGui::PopFont();
+                        ImGui::SameLine(0.0f, 8.0f);
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 2.0f);
+                        if (f.bold) ImGui::PushFont(f.bold);
+                        ImGui::TextUnformatted("Custom Portable Tools");
+                        if (f.bold) ImGui::PopFont();
+                        const float add_w = 88.0f;
+                        const float add_x = ImGui::GetWindowContentRegionMax().x - add_w;
+                        if (add_x > ImGui::GetCursorPosX()) ImGui::SameLine(add_x);
+                        else ImGui::SameLine();
+                        ImGui::SetCursorPosY(9.0f);
+                        if (ImGui::SmallButton("Add Tool...")) {
+                            SDL_ShowOpenFileDialog(on_path_picked, &app.custom_tool_pick, window, nullptr, 0, nullptr, false);
+                        }
+                        ImGui::Spacing();
+                        if (app.custom_tools.empty()) {
+                            ImGui::TextDisabled("Pin standalone portable utilities (7-Zip, PuTTY, Rufus...) for 1-click Launch, Ctrl+K & USB Kit export.");
+                        } else {
+                            int remove_idx = -1;
+                            ImGui::BeginChild("CustomToolList", ImVec2(0.0f, card_h - 52.0f), false);
+                            for (int ci = 0; ci < static_cast<int>(app.custom_tools.size()); ++ci) {
+                                const auto& ct = app.custom_tools[ci];
+                                ImGui::PushID(9000 + ci);
+                                if (ImGui::SmallButton("Launch")) {
+                                    std::string err;
+                                    if (!hb::toolbox::launch_process(ct.path, "", false, &err)) {
+                                        app.show_toast("Launch failed: " + err);
+                                    }
+                                }
+                                ImGui::SameLine(0.0f, 4.0f);
+                                if (ImGui::SmallButton("x")) remove_idx = ci;
+                                ImGui::SameLine(0.0f, 6.0f);
+                                ImGui::TextUnformatted(ct.name.c_str());
+                                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", ct.path.string().c_str());
+                                ImGui::PopID();
+                            }
+                            ImGui::EndChild();
+                            if (remove_idx >= 0) {
+                                app.custom_tools.erase(app.custom_tools.begin() + remove_idx);
+                            }
+                        }
+                        ImGui::EndChild();
+                        ImGui::PopStyleVar();
+                        hb::ui::draw_card_accent_bar(card_pos, ImVec2(card_pos.x + card_w, card_pos.y + card_h),
+                                                     hb::ui::muted_fg(app.dark_theme), 3.0f);
                     }
                     ImGui::EndTable();
                 }
@@ -902,12 +1220,64 @@ int main(int argc, char** argv) {
             ImGui::EndPopup();
         }
 
+        // Quick-Launch Command Palette (Ctrl+K)
+        if (app.open_palette) {
+            ImGui::OpenPopup("QuickLaunchPalette");
+            app.open_palette = false;
+        }
+        if (ImGui::BeginPopupModal("QuickLaunchPalette", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            ImGui::SetNextItemWidth(380.0f);
+            const bool enter = ImGui::InputTextWithHint("##pal", "Type app name (sweep, pdf, convert, capture, view, pad, drop)...",
+                                                        app.palette_buf, sizeof(app.palette_buf),
+                                                        ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::Separator();
+            std::string q(app.palette_buf);
+            for (char& c : q) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            bool launched_first = false;
+            for (const auto& entry : app.catalog) {
+                std::string hay = entry.name + " " + entry.id + " " + entry.exe_name;
+                for (char& c : hay) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (!q.empty() && hay.find(q) == std::string::npos) continue;
+                const auto lex = hb::toolbox::find_local_app_exe(entry, app.exe_dir, app.portable, app.custom_repo_dir);
+                ImGui::BeginDisabled(lex.empty());
+                if (ImGui::Selectable(entry.name.c_str(), false) || (enter && !launched_first && !lex.empty())) {
+                    launched_first = true;
+                    std::string err;
+                    hb::toolbox::launch_process(lex, app.portable ? "--portable" : "", false, &err);
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndDisabled();
+            }
+            for (const auto& ct : app.custom_tools) {
+                std::string hay = ct.name + " " + ct.path.filename().string();
+                for (char& c : hay) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (!q.empty() && hay.find(q) == std::string::npos) continue;
+                const std::string lbl = "[Custom] " + ct.name;
+                if (ImGui::Selectable(lbl.c_str(), false) || (enter && !launched_first)) {
+                    launched_first = true;
+                    std::string err;
+                    hb::toolbox::launch_process(ct.path, "", false, &err);
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::Button("Close")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+
+        static constexpr hb::ui::ShortcutEntry kToolboxKeys[] = {
+            {"Ctrl+K", "Open Quick-Launch command palette"},
+            {"F1", "Show keyboard shortcuts"},
+            {"Esc", "Close active modal"},
+        };
+        hb::ui::draw_shortcuts_modal(app.open_shortcuts, "HazardBytes Toolbox", kToolboxKeys, std::size(kToolboxKeys));
+
         // Status bar
         ImGui::Separator();
         if (!app.toast_msg.empty() && ImGui::GetTime() < app.toast_until) {
-            ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.98f, 1.0f), "%s", app.toast_msg.c_str());
+            ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme), "%s", app.toast_msg.c_str());
         } else {
-            ImGui::TextDisabled("Ready · %s mode · All Quick Run tools work 100%% offline",
+            ImGui::TextDisabled("Ready · %s mode · Ctrl+K Quick Launch · F1 Shortcuts · 100%% offline",
                                 app.portable ? "Portable" : "Installed");
         }
 
@@ -926,6 +1296,16 @@ int main(int argc, char** argv) {
             running = false;
         }
         if (screenshot_path.empty()) SDL_RenderPresent(renderer);
+    }
+
+    if (screenshot_path.empty()) {
+        int ww = 1120, wh = 740;
+        SDL_GetWindowSize(window, &ww, &wh);
+        prefs.set_bool("dark_theme", app.dark_theme);
+        prefs.set_string("custom_tools", serialize_custom_tools(app.custom_tools));
+        prefs.set_int("win_w", ww);
+        prefs.set_int("win_h", wh);
+        prefs.save(prefs_path);
     }
 
     ImGui_ImplSDLRenderer3_Shutdown();

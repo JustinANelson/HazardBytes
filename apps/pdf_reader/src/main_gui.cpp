@@ -1,5 +1,6 @@
 #include "hb/pdf/document.hpp"
 #include "hb/portable.hpp"
+#include "hb/prefs.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
 #include "hb/version.hpp"
@@ -11,6 +12,7 @@
 #include "imgui_impl_sdlrenderer3.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -118,6 +121,7 @@ enum class ToolMode : int {
     CopyText = 13,
     Area = 14,
     Count = 15,
+    Callout = 16,
 };
 
 struct ColorSwatch {
@@ -194,9 +198,92 @@ struct PdfAppState {
     // Scale calibration (default architectural 1/4" = 1'-0" -> 18 PDF pts/ft)
     float pts_per_unit = 18.0f;
     bool measure_metric = false;
+    int scale_preset_idx = 1; // 1/4" = 1'-0"
+    int sheet_filter_mode = 0; // 0 = Normal, 1 = Dim, 2 = Blueprint Invert
+    bool open_shortcuts = false;
+    PendingPathPick save_flat_pick;
+
+    struct ToolPreset {
+        std::string name;
+        int tool_mode = 0;
+        int color_idx = 0;
+        float stroke_width = 2.5f;
+        float font_size = 13.0f;
+    };
+    std::vector<ToolPreset> tool_chest = {
+        {"Electrical - Red", static_cast<int>(ToolMode::Box), 0, 2.5f, 13.0f},
+        {"Plumbing - Blue", static_cast<int>(ToolMode::Arrow), 1, 2.5f, 13.0f},
+        {"HVAC - Green", static_cast<int>(ToolMode::Callout), 3, 2.5f, 13.0f},
+        {"RFI Cloud - Red", static_cast<int>(ToolMode::Cloud), 0, 2.2f, 13.0f},
+        {"Field Note - Amber", static_cast<int>(ToolMode::Comment), 2, 2.0f, 13.0f},
+    };
+    char new_preset_buf[64]{};
+
+    std::unordered_map<int, SDL_Texture*> thumb_textures;
+    void clear_thumb_textures() {
+        for (auto& [pg, tx] : thumb_textures) {
+            if (tx != nullptr) SDL_DestroyTexture(tx);
+        }
+        thumb_textures.clear();
+    }
     float pending_cal_dist_pts = 0.0f;
     float cal_input_value = 24.0f;
     bool open_cal_modal = false;
+
+    // Undo / Redo markup stack (snapshots before mutations, capped at 40)
+    std::vector<std::vector<hb::pdf::MarkupItem>> undo_stack;
+    std::vector<std::vector<hb::pdf::MarkupItem>> redo_stack;
+    void push_undo() {
+        undo_stack.push_back(markups);
+        if (undo_stack.size() > 40) undo_stack.erase(undo_stack.begin());
+        redo_stack.clear();
+    }
+    bool undo() {
+        if (undo_stack.empty()) return false;
+        redo_stack.push_back(markups);
+        markups = std::move(undo_stack.back());
+        undo_stack.pop_back();
+        selected_markup_id = 0;
+        clear_stamp_textures();
+        unsaved_changes = true;
+        return true;
+    }
+    bool redo() {
+        if (redo_stack.empty()) return false;
+        undo_stack.push_back(markups);
+        markups = std::move(redo_stack.back());
+        redo_stack.pop_back();
+        selected_markup_id = 0;
+        clear_stamp_textures();
+        unsaved_changes = true;
+        return true;
+    }
+
+    // Background page +/- 1 pre-render cache
+    std::mutex prefetch_mutex;
+    int prefetch_page = -1;
+    int prefetch_rot = -1;
+    int prefetch_bucket = -1;
+    hb::pdf::PageBitmap prefetch_bmp;
+    std::thread prefetch_worker;
+    ~PdfAppState() { if (prefetch_worker.joinable()) prefetch_worker.join(); }
+    void kick_prefetch(int page_idx, float z, int rot) {
+        if (!doc.is_open() || page_idx < 0 || page_idx >= doc.page_count()) return;
+        const int zb = static_cast<int>(std::round(z * 100.0f));
+        {
+            std::lock_guard<std::mutex> lock(prefetch_mutex);
+            if (prefetch_page == page_idx && prefetch_rot == rot && std::abs(prefetch_bucket - zb) < 10) return;
+        }
+        if (prefetch_worker.joinable()) prefetch_worker.join();
+        prefetch_worker = std::thread([this, page_idx, z, rot, zb]() {
+            auto bmp = doc.render_page(page_idx, z, rot);
+            std::lock_guard<std::mutex> lock(prefetch_mutex);
+            prefetch_page = page_idx;
+            prefetch_rot = rot;
+            prefetch_bucket = zb;
+            prefetch_bmp = std::move(bmp);
+        });
+    }
 
     // Active drag state
     bool dragging_pan = false;
@@ -266,6 +353,7 @@ struct PdfAppState {
         cached_page = p_cached_page = d_cached_a = d_cached_b = -1;
         cached_rot = p_cached_rot = d_cached_rot = -1;
         cached_zoom_bucket = p_cached_zoom_bucket = d_cached_zoom_bucket = -1;
+        clear_thumb_textures();
     }
 
     void clear_stamp_textures() {
@@ -283,6 +371,7 @@ struct PdfAppState {
     }
 
     void erase_markup(std::uint32_t id) {
+        push_undo();
         auto it = stamp_textures.find(id);
         if (it != stamp_textures.end()) {
             if (it->second != nullptr) SDL_DestroyTexture(it->second);
@@ -540,6 +629,31 @@ void draw_markup_on_canvas(PdfAppState& app,
             }
             break;
         }
+        case hb::pdf::MarkupKind::Callout: {
+            const ImVec2 tip = pdf_to_screen(m.rect.left, m.rect.bottom, pw, ph, page_origin, zoom, rot);
+            const ImVec2 tail = pdf_to_screen(m.rect.right, m.rect.top, pw, ph, page_origin, zoom, rot);
+            const float dx = tip.x - tail.x, dy = tip.y - tail.y;
+            const float len = std::hypot(dx, dy);
+            dl->AddLine(tail, tip, col, sw);
+            if (len > 1.0f) {
+                const float ux = dx / len, uy = dy / len;
+                const float head = std::max(8.0f, sw * 4.2f), wing = head * 0.52f;
+                const float bx = tip.x - ux * head, by = tip.y - uy * head;
+                dl->AddTriangleFilled(tip, ImVec2(bx - uy * wing, by + ux * wing),
+                                      ImVec2(bx + uy * wing, by - ux * wing), col);
+            }
+            if (!m.text.empty()) {
+                ImFont* font = ImGui::GetFont();
+                const float fsz = std::max(11.0f, m.font_size * zoom);
+                const ImVec2 tsz = font->CalcTextSizeA(fsz, 260.0f, 0.0f, m.text.c_str());
+                const ImVec2 box_min(tail.x + 2.0f, tail.y - tsz.y * 0.5f - 3.0f);
+                const ImVec2 box_max(box_min.x + tsz.x + 8.0f, box_min.y + tsz.y + 6.0f);
+                dl->AddRectFilled(box_min, box_max, IM_COL32(255, 255, 255, 238), 2.0f);
+                dl->AddRect(box_min, box_max, col, 2.0f, 0, 1.4f);
+                dl->AddText(font, fsz, ImVec2(box_min.x + 4.0f, box_min.y + 3.0f), col, m.text.c_str(), nullptr, 260.0f);
+            }
+            break;
+        }
     }
 
     if (selected && (m.kind == hb::pdf::MarkupKind::StampPaste ||
@@ -554,8 +668,21 @@ void draw_markup_on_canvas(PdfAppState& app,
 } // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] && std::string_view(argv[i]) == "--version") {
+            std::printf("%s\n", hb::kVersion);
+            return 0;
+        }
+    }
+
     PdfAppState app;
     app.portable = hb::is_portable_mode(argc, argv);
+    const auto prefs_path = hb::resolve_config_dir("PDF", app.portable) / "prefs.ini";
+    hb::Prefs prefs;
+    prefs.load(prefs_path);
+    app.dark_theme = prefs.get_bool("dark_theme", true);
+    const int init_w = std::clamp(prefs.get_int("win_w", 1360), 1024, 2560);
+    const int init_h = std::clamp(prefs.get_int("win_h", 820), 680, 1600);
 
     // Parse CLI flags early so --screenshot can skip VSync & use software renderer.
     std::string screenshot_path;
@@ -584,6 +711,7 @@ int main(int argc, char** argv) {
     const auto wake_evt = static_cast<SDL_EventType>(SDL_RegisterEvents(1));
     app.open_pick.wake_event = wake_evt;
     app.save_pick.wake_event = wake_evt;
+    app.save_flat_pick.wake_event = wake_evt;
     app.compare_pick.wake_event = wake_evt;
     app.export_png_pick.wake_event = wake_evt;
     app.export_csv_pick.wake_event = wake_evt;
@@ -596,7 +724,7 @@ int main(int argc, char** argv) {
     if (app.portable) title += " [Portable]";
 
     SDL_Window* window = SDL_CreateWindow(
-        title.c_str(), 1360, 820, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        title.c_str(), init_w, init_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window == nullptr) {
         SDL_Quit();
         return 1;
@@ -713,15 +841,22 @@ int main(int argc, char** argv) {
     int frame_counter = 0;
 
     while (running) {
+        const bool has_toast = !app.toast_msg.empty() && ImGui::GetTime() < app.toast_until;
         SDL_Event ev;
-        if (screenshot_path.empty()
-                ? SDL_WaitEventTimeout(&ev, idle_frames > 0 ? 16 : 250)
-                : SDL_PollEvent(&ev)) {
+        const bool got_ev = !screenshot_path.empty()
+                                ? SDL_PollEvent(&ev)
+                                : ((idle_frames > 0 || has_toast)
+                                       ? SDL_WaitEventTimeout(&ev, idle_frames > 0 ? 16 : 250)
+                                       : SDL_WaitEvent(&ev));
+        if (got_ev) {
             do {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
                 if (ev.type == SDL_EVENT_QUIT) running = false;
                 else if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                          ev.window.windowID == SDL_GetWindowID(window)) running = false;
+                else if (ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+                    hb::ui::handle_dpi_scale_change(window, 15.0f);
+                }
                 else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data != nullptr) {
                     app.open_file(fs_path_from_utf8(ev.drop.data));
                 }
@@ -743,9 +878,17 @@ int main(int argc, char** argv) {
         }
         if (std::string sp = take_pick(app.save_pick); !sp.empty() && app.doc.is_open()) {
             std::string err;
-            app.show_toast(app.doc.save_copy(fs_path_from_utf8(sp), app.markups, &err)
+            app.show_toast(app.doc.save_copy(fs_path_from_utf8(sp), app.markups, &err, false)
                                ? ("Saved PDF: " + sp)
                                : ("Save failed: " + err));
+            if (err.empty()) app.unsaved_changes = false;
+            needs_redraw = true;
+        }
+        if (std::string fp = take_pick(app.save_flat_pick); !fp.empty() && app.doc.is_open()) {
+            std::string err;
+            app.show_toast(app.doc.save_copy(fs_path_from_utf8(fp), app.markups, &err, true)
+                               ? ("Saved Flattened Submittal PDF: " + fp)
+                               : ("Flatten save failed: " + err));
             if (err.empty()) app.unsaved_changes = false;
             needs_redraw = true;
         }
@@ -772,8 +915,10 @@ int main(int argc, char** argv) {
             needs_redraw = true;
         }
         if (std::string csv_p = take_pick(app.export_csv_pick); !csv_p.empty()) {
-            app.show_toast(hb::pdf::export_markups_csv(app.markups, fs_path_from_utf8(csv_p))
-                               ? ("Exported markups CSV: " + csv_p)
+            std::vector<hb::pdf::BookmarkItem> all_bms = app.custom_bookmarks;
+            all_bms.insert(all_bms.end(), app.outline_bookmarks.begin(), app.outline_bookmarks.end());
+            app.show_toast(hb::pdf::export_markups_csv(app.markups, fs_path_from_utf8(csv_p), all_bms)
+                               ? ("Exported takeoff CSV: " + csv_p)
                                : "Markup CSV export failed.");
             needs_redraw = true;
         }
@@ -805,9 +950,14 @@ int main(int argc, char** argv) {
             needs_redraw = true;
         }
 
+        if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F1)) {
+            app.open_shortcuts = true;
+            needs_redraw = true;
+        }
         if (!io.WantTextInput && app.doc.is_open()) {
-            if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z) && !app.markups.empty()) {
-                app.erase_markup(app.markups.back().id);
+            if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z) && app.undo()) {
+                needs_redraw = true;
+            } else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y) && app.redo()) {
                 needs_redraw = true;
             } else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V) && !app.clip_bitmap.empty()) {
                 app.paste_clipboard_at(app.page_w_pts * 0.25f, app.page_h_pts * 0.75f);
@@ -895,6 +1045,13 @@ int main(int argc, char** argv) {
                 std::string def = app.doc.path().stem().string() + "_marked.pdf";
                 SDL_ShowSaveFileDialog(on_path_picked, &app.save_pick, window, kPdfFilter, 2, def.c_str());
             }
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::Button("Flatten")) {
+                static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
+                std::string def = app.doc.path().stem().string() + "_submittal_flat.pdf";
+                SDL_ShowSaveFileDialog(on_path_picked, &app.save_flat_pick, window, kPdfFilter, 2, def.c_str());
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Submittal Mode: burns all markups permanently into page content");
             ImGui::SameLine(0.0f, 4.0f);
             if (ImGui::Button("Pages")) app.open_pages_modal = true;
             ImGui::SameLine(0.0f, 4.0f);
@@ -1069,16 +1226,34 @@ int main(int argc, char** argv) {
             tool_btn("Highlight", ToolMode::Highlight, "Drag translucent highlight");
             tool_btn("Box", ToolMode::Box, "Draw redline box");
             tool_btn("Cloud", ToolMode::Cloud, "Draw scalloped revision cloud");
-            tool_btn("Arrow", ToolMode::Arrow, "Draw callout arrow");
+            tool_btn("Arrow", ToolMode::Arrow, "Draw callout arrow (hold Shift for 45-deg snap)");
+            tool_btn("Callout", ToolMode::Callout, "Drag leader arrow & enter callout note");
             tool_btn("Ink", ToolMode::Freehand, "Freehand redline pen");
-            tool_btn("Measure", ToolMode::Measure, "Drag between two points to measure");
+            tool_btn("Measure", ToolMode::Measure, "Drag to measure (hold Shift for 45-deg snap)");
             tool_btn("Area", ToolMode::Area, "Click polygon vertices, right-click or Enter to finish Area/Perimeter");
             tool_btn("Count", ToolMode::Count, "Click to drop numbered takeoff count pins (#1, #2...)");
             tool_btn("Calibrate", ToolMode::Calibrate, "Drag across a known dimension to calibrate scale");
+            // Row 3: Scale, Sheet Filter, Color Swatches, Stroke/Font Size & Undo/Redo/Del
+            ImGui::NewLine();
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 2.0f);
+            static constexpr const char* kScaleNames[] = {"1/8\"=1'", "1/4\"=1'", "1/2\"=1'", "1\"=10'", "1\"=20'", "1:50", "1:100"};
+            static constexpr float kScalePts[] = {9.0f, 18.0f, 36.0f, 7.2f, 3.6f, 56.6929f, 28.3465f};
+            static constexpr bool kScaleMetric[] = {false, false, false, false, false, true, true};
+            ImGui::SetNextItemWidth(92.0f);
+            if (ImGui::Combo("##preset_sc", &app.scale_preset_idx, kScaleNames, 7)) {
+                app.pts_per_unit = kScalePts[app.scale_preset_idx];
+                app.measure_metric = kScaleMetric[app.scale_preset_idx];
+                app.show_toast(std::string("Scale set to ") + kScaleNames[app.scale_preset_idx]);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Preset architectural / engineering scale");
+            ImGui::SameLine(0.0f, 6.0f);
+            static constexpr const char* kSheetFilters[] = {"Sheet: Std", "Sheet: Dim", "Blueprint"};
+            ImGui::SetNextItemWidth(98.0f);
+            ImGui::Combo("##sh_flt", &app.sheet_filter_mode, kSheetFilters, 3);
 
-            hb::ui::same_line_wrap(120.0f, 5.0f);
+            hb::ui::same_line_wrap(140.0f, 6.0f);
             ImGui::TextDisabled("|");
-            ImGui::SameLine(0.0f, 5.0f);
+            ImGui::SameLine(0.0f, 6.0f);
             for (int ci = 0; ci < static_cast<int>(std::size(kPalette)); ++ci) {
                 ImGui::PushID(ci);
                 const bool sel = (app.color_idx == ci);
@@ -1091,10 +1266,10 @@ int main(int argc, char** argv) {
                         ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), IM_COL32(255, 255, 255, 255), 2.0f, 0, 2.0f);
                 }
                 ImGui::PopID();
-                ImGui::SameLine(0.0f, 2.0f);
+                ImGui::SameLine(0.0f, 3.0f);
             }
 
-            hb::ui::same_line_wrap(190.0f, 5.0f);
+            hb::ui::same_line_wrap(245.0f, 6.0f);
             ImGui::TextDisabled("|");
             ImGui::SameLine(0.0f, 5.0f);
             ImGui::SetNextItemWidth(96.0f); // widened so thumb never overlaps label text
@@ -1104,13 +1279,46 @@ int main(int argc, char** argv) {
                 ImGui::SliderFloat("##sw", &app.stroke_width, 1.0f, 12.0f, "%.1f px");
             }
             ImGui::SameLine(0.0f, 6.0f);
-            ImGui::BeginDisabled(app.markups.empty());
-            if (ImGui::SmallButton("Undo")) app.erase_markup(app.markups.back().id);
+            ImGui::BeginDisabled(app.undo_stack.empty());
+            if (ImGui::SmallButton("Undo")) app.undo();
+            ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, 3.0f);
+            ImGui::BeginDisabled(app.redo_stack.empty());
+            if (ImGui::SmallButton("Redo")) app.redo();
             ImGui::EndDisabled();
             ImGui::SameLine(0.0f, 3.0f);
             ImGui::BeginDisabled(app.selected_markup_id == 0);
             if (ImGui::SmallButton("Del")) app.erase_markup(app.selected_markup_id);
             ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, 6.0f);
+            if (ImGui::SmallButton("Tool Chest")) ImGui::OpenPopup("ToolChestPopup");
+            if (ImGui::BeginPopup("ToolChestPopup")) {
+                ImGui::TextDisabled("AEC Markup Presets");
+                ImGui::Separator();
+                for (std::size_t pi = 0; pi < app.tool_chest.size(); ++pi) {
+                    const auto& pr = app.tool_chest[pi];
+                    ImGui::PushID(static_cast<int>(pi));
+                    if (ImGui::Selectable(pr.name.c_str())) {
+                        app.tool = static_cast<ToolMode>(pr.tool_mode);
+                        app.color_idx = std::clamp(pr.color_idx, 0, static_cast<int>(std::size(kPalette)) - 1);
+                        app.stroke_width = pr.stroke_width;
+                        app.font_size = pr.font_size;
+                        app.show_toast("Preset: " + pr.name);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::Separator();
+                ImGui::SetNextItemWidth(160.0f);
+                ImGui::InputTextWithHint("##new_preset", "Preset name...", app.new_preset_buf, sizeof(app.new_preset_buf));
+                ImGui::SameLine();
+                if (ImGui::SmallButton("+ Save") && app.new_preset_buf[0] != '\0') {
+                    app.tool_chest.push_back(PdfAppState::ToolPreset{
+                        app.new_preset_buf, static_cast<int>(app.tool), app.color_idx, app.stroke_width, app.font_size});
+                    app.new_preset_buf[0] = '\0';
+                }
+                ImGui::EndPopup();
+            }
         }
         ImGui::Separator();
 
@@ -1119,7 +1327,7 @@ int main(int argc, char** argv) {
 
         // --- Left Sidebar ---
         if (app.show_sidebar) {
-            ImGui::BeginChild("Sidebar", ImVec2(270.0f, body_h), true);
+            ImGui::BeginChild("Sidebar", ImVec2(308.0f, body_h), true);
             if (ImGui::BeginTabBar("SideTabs")) {
                 if (ImGui::BeginTabItem("Bookmarks", nullptr, app.force_side_tab == 0 ? ImGuiTabItemFlags_SetSelected : 0)) {
                     if (app.force_side_tab == 0) app.force_side_tab = -1;
@@ -1294,6 +1502,46 @@ int main(int argc, char** argv) {
                     }
                     ImGui::EndTabItem();
                 }
+
+                if (ImGui::BeginTabItem("Thumbs")) {
+                    if (!app.doc.is_open()) {
+                        ImGui::TextDisabled("Open a PDF to view page thumbnails.");
+                    } else {
+                        const int total = app.doc.page_count();
+                        const int show_max = std::min(total, 60);
+                        for (int pi = 0; pi < show_max; ++pi) {
+                            auto it = app.thumb_textures.find(pi);
+                            if (it == app.thumb_textures.end()) {
+                                float pw = 612.0f, ph = 792.0f;
+                                app.doc.page_size_pts(pi, pw, ph);
+                                const float sc = std::clamp(160.0f / std::max(1.0f, pw), 0.08f, 0.5f);
+                                const auto bmp = app.doc.render_page(pi, sc, 0);
+                                SDL_Texture* tx = bmp.empty() ? nullptr : create_texture_from_bitmap(renderer, bmp);
+                                it = app.thumb_textures.emplace(pi, tx).first;
+                            }
+                            ImGui::PushID(4000 + pi);
+                            const bool is_cur = (pi == app.current_page);
+                            if (it->second) {
+                                float tw = 0.0f, th = 0.0f;
+                                SDL_GetTextureSize(it->second, &tw, &th);
+                                const float draw_w = std::min(210.0f, std::max(80.0f, ImGui::GetContentRegionAvail().x - 12.0f));
+                                const float draw_h = (tw > 0.0f) ? (th * draw_w / tw) : 120.0f;
+                                if (is_cur) ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
+                                if (ImGui::ImageButton("##th", (ImTextureID)(uintptr_t)it->second, ImVec2(draw_w, draw_h))) {
+                                    app.go_to_page(pi);
+                                }
+                                if (is_cur) ImGui::PopStyleColor();
+                            }
+                            ImGui::TextColored(is_cur ? hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme)
+                                                      : hb::ui::muted_fg(app.dark_theme),
+                                               "Page %d%s", pi + 1, is_cur ? " (current)" : "");
+                            ImGui::Spacing();
+                            ImGui::PopID();
+                        }
+                        if (total > show_max) ImGui::TextDisabled("Showing first %d of %d pages.", show_max, total);
+                    }
+                    ImGui::EndTabItem();
+                }
                 ImGui::EndTabBar();
             }
             ImGui::EndChild();
@@ -1420,10 +1668,25 @@ int main(int argc, char** argv) {
                     if (app.page_tex == nullptr || app.cached_page != app.current_page ||
                         app.cached_rot != app.rotation || std::abs(app.cached_zoom_bucket - zoom_bucket) >= 10) {
                         if (app.page_tex != nullptr) SDL_DestroyTexture(app.page_tex);
-                        app.page_tex = create_texture_from_bitmap(renderer, app.doc.render_page(app.current_page, app.zoom, app.rotation));
+                        hb::pdf::PageBitmap ready_bmp;
+                        {
+                            std::lock_guard<std::mutex> lock(app.prefetch_mutex);
+                            if (app.prefetch_page == app.current_page && app.prefetch_rot == app.rotation &&
+                                std::abs(app.prefetch_bucket - zoom_bucket) < 10 && !app.prefetch_bmp.empty()) {
+                                ready_bmp = std::move(app.prefetch_bmp);
+                                app.prefetch_page = -1;
+                            }
+                        }
+                        if (ready_bmp.empty()) {
+                            ready_bmp = app.doc.render_page(app.current_page, app.zoom, app.rotation);
+                        }
+                        app.page_tex = create_texture_from_bitmap(renderer, ready_bmp);
                         app.cached_page = app.current_page;
                         app.cached_rot = app.rotation;
                         app.cached_zoom_bucket = zoom_bucket;
+                        if (screenshot_path.empty() && app.current_page + 1 < app.doc.page_count()) {
+                            app.kick_prefetch(app.current_page + 1, app.zoom, app.rotation);
+                        }
                     }
                     active_tex = app.page_tex;
                 }
@@ -1450,7 +1713,11 @@ int main(int argc, char** argv) {
                 dl->AddRectFilled(ImVec2(page_origin.x + 4, page_origin.y + 4),
                                   ImVec2(page_end.x + 4, page_end.y + 4), IM_COL32(0, 0, 0, 80));
                 if (active_tex != nullptr) {
-                    dl->AddImage(reinterpret_cast<ImTextureID>(active_tex), page_origin, page_end);
+                    const ImU32 tint = (app.sheet_filter_mode == 1) ? IM_COL32(205, 198, 182, 255)
+                                     : (app.sheet_filter_mode == 2) ? IM_COL32(110, 175, 240, 255)
+                                                                    : IM_COL32(255, 255, 255, 255);
+                    dl->AddImage(reinterpret_cast<ImTextureID>(active_tex), page_origin, page_end,
+                                 ImVec2(0, 0), ImVec2(1, 1), tint);
                 } else {
                     dl->AddRectFilled(page_origin, page_end, IM_COL32(255, 255, 255, 255));
                 }
@@ -1617,6 +1884,7 @@ int main(int argc, char** argv) {
                             case ToolMode::Box: app.active_draft.kind = hb::pdf::MarkupKind::BoxRect; break;
                             case ToolMode::Cloud: app.active_draft.kind = hb::pdf::MarkupKind::RevisionCloud; break;
                             case ToolMode::Arrow: app.active_draft.kind = hb::pdf::MarkupKind::Arrow; break;
+                            case ToolMode::Callout: app.active_draft.kind = hb::pdf::MarkupKind::Callout; break;
                             case ToolMode::Measure:
                             case ToolMode::Calibrate: app.active_draft.kind = hb::pdf::MarkupKind::MeasureLine; break;
                             case ToolMode::Freehand:
@@ -1646,11 +1914,16 @@ int main(int argc, char** argv) {
                 } else if (app.dragging_resize) app.dragging_resize = false;
 
                 if (app.dragging_create) {
+                    float sx = pdf_x, sy = pdf_y;
+                    if (io.KeyShift && (app.tool == ToolMode::Measure || app.tool == ToolMode::Arrow ||
+                                        app.tool == ToolMode::Callout || app.tool == ToolMode::Calibrate)) {
+                        std::tie(sx, sy) = hb::pdf::snap_point_ortho(app.active_draft.rect.left, app.active_draft.rect.bottom, pdf_x, pdf_y);
+                    }
                     if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                        app.active_draft.rect.right = pdf_x;
-                        app.active_draft.rect.top = pdf_y;
+                        app.active_draft.rect.right = sx;
+                        app.active_draft.rect.top = sy;
                         if (app.tool == ToolMode::Measure) {
-                            const float d = std::hypot(pdf_x - app.active_draft.rect.left, pdf_y - app.active_draft.rect.bottom);
+                            const float d = std::hypot(sx - app.active_draft.rect.left, sy - app.active_draft.rect.bottom);
                             app.active_draft.text = hb::pdf::format_measurement(d, app.pts_per_unit, app.measure_metric);
                         } else if (app.tool == ToolMode::Calibrate) {
                             app.active_draft.text = "Known Length";
@@ -1666,7 +1939,16 @@ int main(int argc, char** argv) {
                         const hb::pdf::PdfRect nr = app.active_draft.rect.normalized();
                         const float seg_len = std::hypot(app.active_draft.rect.right - app.active_draft.rect.left,
                                                          app.active_draft.rect.top - app.active_draft.rect.bottom);
-                        if (app.tool == ToolMode::CopySection && nr.width() >= 4.0f && nr.height() >= 4.0f) {
+                        if (app.tool == ToolMode::Callout && seg_len >= 4.0f) {
+                            app.push_undo();
+                            app.active_draft.id = app.next_markup_id++;
+                            app.markups.push_back(std::move(app.active_draft));
+                            app.selected_markup_id = app.markups.back().id;
+                            app.edit_markup_id = app.selected_markup_id;
+                            app.edit_buf[0] = '\0';
+                            app.open_text_editor = true;
+                            app.unsaved_changes = true;
+                        } else if (app.tool == ToolMode::CopySection && nr.width() >= 4.0f && nr.height() >= 4.0f) {
                             app.clip_bitmap = app.doc.copy_region(app.current_page, nr, 2.5f);
                             app.clip_w_pts = nr.width();
                             app.clip_h_pts = nr.height();
@@ -1776,6 +2058,18 @@ int main(int argc, char** argv) {
             ImGui::EndPopup();
         }
 
+        static constexpr hb::ui::ShortcutEntry kPdfKeys[] = {
+            {"Ctrl+Z / Ctrl+Y", "Undo / Redo markups"},
+            {"Ctrl+V", "Paste copied section snapshot"},
+            {"Shift + Drag", "Snap Measure / Arrow / Callout to 45 deg"},
+            {"Tab", "Flip between active and pinned sheet"},
+            {"PageUp / PageDown", "Previous / Next sheet"},
+            {"Enter / Esc", "Finish / Cancel Area polygon"},
+            {"Delete", "Delete selected markup"},
+            {"F1", "Show keyboard shortcuts"},
+        };
+        hb::ui::draw_shortcuts_modal(app.open_shortcuts, "HazardBytes PDF", kPdfKeys, std::size(kPdfKeys));
+
         // Status bar
         ImGui::Separator();
         if (hb::ui::fonts().mono) ImGui::PushFont(hb::ui::fonts().mono);
@@ -1809,6 +2103,15 @@ int main(int argc, char** argv) {
             running = false;
         }
         if (screenshot_path.empty()) SDL_RenderPresent(renderer);
+    }
+
+    if (screenshot_path.empty()) {
+        int ww = 1360, wh = 820;
+        SDL_GetWindowSize(window, &ww, &wh);
+        prefs.set_bool("dark_theme", app.dark_theme);
+        prefs.set_int("win_w", ww);
+        prefs.set_int("win_h", wh);
+        prefs.save(prefs_path);
     }
 
     app.clear_caches();

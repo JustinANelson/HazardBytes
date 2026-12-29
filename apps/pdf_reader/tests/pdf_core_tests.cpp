@@ -321,11 +321,34 @@ int main(int argc, char** argv) {
 
         const auto csv_out = tmp / "markups.csv";
         const auto md_out = tmp / "markups.md";
-        CHECK(hb::pdf::export_markups_csv(markups, csv_out));
+        CHECK(hb::pdf::export_markups_csv(markups, csv_out, bms));
         CHECK(hb::pdf::export_markups_markdown(markups, "sample.pdf", md_out));
         CHECK(std::filesystem::file_size(csv_out, ec) > 40);
         CHECK(std::filesystem::file_size(md_out, ec) > 40);
+        {
+            std::ifstream in(csv_out);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(body.find("Sheet") != std::string::npos);
+            CHECK(body.find("A1.01 Foundation") != std::string::npos);
+            CHECK(body.find("SUMMARY,CountPins,1") != std::string::npos);
+        }
         CHECK(!doc.has_changed_on_disk());
+
+        // Flattened Submittal PDF export
+        const auto flat_pdf = tmp / "sample_flattened.pdf";
+        CHECK(doc.save_copy(flat_pdf, markups, &err, true));
+        hb::pdf::PdfDocument flat_doc;
+        CHECK(flat_doc.open(flat_pdf, &err));
+        CHECK(flat_doc.page_count() == 2);
+        CHECK(!flat_doc.render_page(0, 1.0f).empty());
+        flat_doc.close();
+
+        // Shift-ortho 45-degree snap + Callout markup check
+        const auto [sx, sy] = hb::pdf::snap_point_ortho(0.0f, 0.0f, 100.0f, 10.0f);
+        CHECK(std::fabs(sy) < 0.01f && std::fabs(sx - 100.498f) < 0.1f);
+        const auto [dx, dy] = hb::pdf::snap_point_ortho(0.0f, 0.0f, 50.0f, 48.0f);
+        CHECK(std::fabs(dx - dy) < 0.01f);
+        CHECK(std::string(hb::pdf::markup_kind_name(hb::pdf::MarkupKind::Callout)) == "Callout");
     }
 
     doc.close();

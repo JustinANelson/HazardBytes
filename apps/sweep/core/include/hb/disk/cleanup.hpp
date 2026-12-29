@@ -40,9 +40,24 @@ struct CleanupReport {
     std::uint64_t files_skipped = 0;
 };
 
+struct CleanupFilePreview {
+    std::filesystem::path path;
+    std::uint64_t bytes = 0;
+};
+
+struct ArtifactHit {
+    std::filesystem::path path;
+    std::string kind; // "Empty Folder" or dev cache folder name (e.g. "node_modules")
+    std::uint64_t bytes = 0;
+};
+
 const char* cleanup_category_name(CleanupCategory cat);
 std::vector<CleanupTarget> discover_cleanup_targets();
 void analyze_cleanup_targets(std::vector<CleanupTarget>& targets, std::atomic<bool>* cancel_flag = nullptr);
+std::vector<CleanupFilePreview> preview_cleanup_target(const CleanupTarget& target, std::size_t limit = 25);
+std::vector<ArtifactHit> find_empty_and_dev_artifacts(const std::filesystem::path& root,
+                                                      std::size_t max_hits = 200,
+                                                      std::atomic<bool>* cancel_flag = nullptr);
 CleanupReport clean_target(const CleanupTarget& target, std::atomic<bool>* cancel_flag = nullptr);
 
 } // namespace hb::disk

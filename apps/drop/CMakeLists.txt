@@ -3,12 +3,13 @@ target_include_directories(hb_drop_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/core/
 target_link_libraries(hb_drop_core PUBLIC hb_common)
 
 if(WIN32)
-    target_link_libraries(hb_drop_core PUBLIC ws2_32)
+    target_link_libraries(hb_drop_core PUBLIC ws2_32 bcrypt)
     add_executable(hb_drop WIN32 src/main_gui.cpp)
 else()
     add_executable(hb_drop src/main_gui.cpp)
 endif()
 target_link_libraries(hb_drop PRIVATE hb_drop_core hb_ui hb_common)
+hb_apply_win32_resources(hb_drop "HazardBytes Drop" "Zero-account LAN-only file & clipboard transfer")
 
 add_executable(hb_drop_tests tests/drop_tests.cpp)
 target_link_libraries(hb_drop_tests PRIVATE hb_drop_core hb_common)

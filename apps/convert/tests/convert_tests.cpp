@@ -2,6 +2,7 @@
 #include "hb/image_io.hpp"
 
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <vector>
 
@@ -97,6 +98,106 @@ int main() {
     hb::convert::ConvertOptions png_opts{hb::convert::OutputFormat::Png, 85, 200};
     const auto pr = hb::convert::convert_image(src, tmp / "out", png_opts);
     CHECK(pr.ok && pr.out_w == 200 && pr.out_h == 150);
+
+    // Naming templates, recursive folder expansion & field stamp
+    CHECK(hb::convert::format_output_stem("{name}_{w}x{h}_{seq}", "site", 1920, 1080, 7) == "site_1920x1080_007");
+    const auto expanded = hb::convert::expand_image_paths({tmp});
+    CHECK(expanded.size() >= 3);
+
+    hb::convert::ConvertOptions stamp_opts{};
+    stamp_opts.format = hb::convert::OutputFormat::Png;
+    stamp_opts.max_dimension = 0;
+    stamp_opts.add_field_stamp = true;
+    stamp_opts.stamp_text = "TEST 2026-12-29";
+    stamp_opts.name_template = "{name}_stamped";
+    const auto sr = hb::convert::convert_image(src, tmp / "out_stamp", stamp_opts);
+    CHECK(sr.ok && sr.dst.stem().string() == "input_stamped");
+
+    // Estimate converted preview + Image-to-PDF combine
+    std::uint64_t eb = 0, ea = 0;
+    int ew = 0, eh = 0, tw = 0, th = 0;
+    std::vector<std::uint8_t> trgba;
+    CHECK(hb::convert::estimate_converted_image(src, jpg_opts, 128, eb, ea, ew, eh, tw, th, trgba));
+    CHECK(eb > 0 && ea > 0 && ew == 200 && eh == 150 && !trgba.empty());
+
+    const auto pdf_out = tmp / "combined.pdf";
+    CHECK(hb::convert::combine_images_to_pdf({src, sr.dst}, jpg_opts, pdf_out));
+    CHECK(std::filesystem::file_size(pdf_out, ec) > 200);
+    {
+        std::ifstream pin(pdf_out, std::ios::binary);
+        std::string pbody((std::istreambuf_iterator<char>(pin)), std::istreambuf_iterator<char>());
+        CHECK(pbody.rfind("%PDF-1.4", 0) == 0);
+        CHECK(pbody.find("%%EOF") != std::string::npos);
+    }
+
+    // FastStone Tier 1 tests: resize modes, search-replace rename + {date}, rename_only, subfolders, conflicts, rotate/grayscale
+    {
+        hb::convert::ConvertOptions dim_opts{};
+        int dw = 0, dh = 0;
+        dim_opts.resize_mode = hb::convert::ResizeMode::Percentage;
+        dim_opts.scale_percent = 50;
+        hb::convert::compute_target_dimensions(400, 300, dim_opts, dw, dh);
+        CHECK(dw == 200 && dh == 150);
+
+        dim_opts.resize_mode = hb::convert::ResizeMode::FitBox;
+        dim_opts.box_width = 200; dim_opts.box_height = 100;
+        hb::convert::compute_target_dimensions(400, 300, dim_opts, dw, dh);
+        CHECK(dw == 133 && dh == 100);
+
+        dim_opts.resize_mode = hb::convert::ResizeMode::ExactStretch;
+        dim_opts.no_upscale = false;
+        hb::convert::compute_target_dimensions(400, 300, dim_opts, dw, dh);
+        CHECK(dw == 200 && dh == 100);
+
+        dim_opts.resize_mode = hb::convert::ResizeMode::LongestEdge;
+        dim_opts.max_dimension = 1920; dim_opts.no_upscale = true;
+        hb::convert::compute_target_dimensions(400, 300, dim_opts, dw, dh);
+        CHECK(dw == 400 && dh == 300);
+
+        hb::convert::ConvertOptions rn_opts{};
+        rn_opts.name_template = "{date}_{name}_{seq}";
+        rn_opts.rename_find = "IMG_";
+        rn_opts.rename_replace = "AHU01_";
+        const std::string rn_stem = hb::convert::format_output_stem_ex(rn_opts, "IMG_04", 0, 0, 10);
+        CHECK(rn_stem.find("AHU01_04_010") != std::string::npos);
+
+        // Nested subfolder preservation + rename-only + conflict Skip / AutoRename
+        const auto nest_in = tmp / "site" / "MechRoom";
+        std::filesystem::create_directories(nest_in, ec);
+        const auto nest_src = nest_in / "IMG_unit.png";
+        CHECK(hb::write_rgba_png(nest_src, 80, 60, rgba.data()));
+
+        hb::convert::ConvertOptions ro{};
+        ro.rename_only = true;
+        ro.name_template = "{name}";
+        ro.rename_find = "IMG_";
+        ro.rename_replace = "RTU_";
+        ro.base_input_root = tmp / "site";
+        ro.preserve_subfolders = true;
+        const auto r1 = hb::convert::convert_image(nest_src, tmp / "site_out", ro);
+        CHECK(r1.ok && !r1.skipped);
+        CHECK(r1.dst == (tmp / "site_out" / "MechRoom" / "RTU_unit.png"));
+        CHECK(r1.bytes_after == r1.bytes_before);
+
+        ro.conflict_action = hb::convert::ConflictAction::Skip;
+        const auto r_skip = hb::convert::convert_image(nest_src, tmp / "site_out", ro);
+        CHECK(r_skip.ok && r_skip.skipped);
+
+        ro.conflict_action = hb::convert::ConflictAction::AutoRename;
+        const auto r_ren = hb::convert::convert_image(nest_src, tmp / "site_out", ro);
+        CHECK(r_ren.ok && !r_ren.skipped && r_ren.dst.filename().string() == "RTU_unit (1).png");
+
+        // Rotate 90 CW + Grayscale
+        std::vector<std::uint8_t> px(4 * 3 * 4, 255);
+        px[0] = 200; px[1] = 50; px[2] = 10; px[3] = 255;
+        int pw = 4, ph = 3;
+        hb::convert::ConvertOptions adj{};
+        adj.rotate = hb::convert::RotateMode::Cw90;
+        adj.grayscale = true;
+        hb::convert::apply_pixel_adjustments_rgba(px, pw, ph, adj);
+        CHECK(pw == 3 && ph == 4);
+        CHECK(px[0] == px[1] && px[1] == px[2]);
+    }
 
     std::filesystem::remove_all(tmp, ec);
     std::cout << "All hb_convert_tests passed.\n";

@@ -33,6 +33,7 @@ else()
 endif()
 
 target_link_libraries(hb_pdf PRIVATE hb_pdf_core hb_ui hb_common)
+hb_apply_win32_resources(hb_pdf "HazardBytes PDF" "Construction-document PDF viewer & markup tool")
 
 add_executable(hb_pdf_tests
     tests/pdf_core_tests.cpp

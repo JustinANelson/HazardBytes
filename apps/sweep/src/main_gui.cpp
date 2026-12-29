@@ -5,6 +5,7 @@
 #include "hb/disk/treemap.hpp"
 #include "hb/disk/triage.hpp"
 #include "hb/portable.hpp"
+#include "hb/prefs.hpp"
 #include "hb/ui/platform.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -400,12 +402,68 @@ struct AppState {
     hb::disk::DuplicateScanner dup_scanner;
     std::uint64_t seen_dup_gen = 0;
     std::vector<hb::disk::DuplicateGroup> dup_groups;
+    std::set<std::uint32_t> dup_selected_ids;
+    bool open_dup_batch_recycle = false;
     int dup_min_size_idx = 1;
+    bool use_allocated_size = false;
+    bool open_shortcuts = false;
 
     // Cleanup, Startup, Installed & Triage
     CleanupState cleanup;
+    std::vector<hb::disk::ArtifactHit> artifact_hits;
+    std::atomic<bool> artifact_running{false};
+    std::atomic<bool> artifact_cancel{false};
+    std::mutex artifact_mutex;
+    bool artifact_has_result = false;
+    bool artifact_scanned = false;
+    std::vector<hb::disk::ArtifactHit> pending_artifacts;
+    std::thread artifact_worker;
+    char exclusions_buf[512] = "Windows\\WinSxS;node_modules\\.cache";
+    bool open_exclusions_modal = false;
     bool open_cleanup_confirm = false;
+    bool open_cleanup_preview = false;
+    std::string cleanup_preview_title;
+    std::vector<hb::disk::CleanupFilePreview> cleanup_preview_rows;
+
+    bool is_excluded_path(std::string_view p) const {
+        std::string low_p(p);
+        for (char& c : low_p) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::string_view raw(exclusions_buf);
+        std::size_t pos = 0;
+        while (pos < raw.size()) {
+            const std::size_t semi = raw.find(';', pos);
+            std::string_view tok = (semi == std::string_view::npos) ? raw.substr(pos) : raw.substr(pos, semi - pos);
+            while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
+            while (!tok.empty() && tok.back() == ' ') tok.remove_suffix(1);
+            if (!tok.empty()) {
+                std::string low_t(tok);
+                for (char& c : low_t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (low_p.find(low_t) != std::string::npos) return true;
+            }
+            if (semi == std::string_view::npos) break;
+            pos = semi + 1;
+        }
+        return false;
+    }
+
+    void start_artifact_scan(const std::string& root) {
+        if (artifact_running.load()) return;
+        if (artifact_worker.joinable()) artifact_worker.join();
+        artifact_cancel.store(false, std::memory_order_relaxed);
+        artifact_running.store(true, std::memory_order_release);
+        artifact_worker = std::thread([this, root]() {
+            auto hits = hb::disk::find_empty_and_dev_artifacts(fs_path_from_utf8(root), 200, &artifact_cancel);
+            {
+                std::lock_guard<std::mutex> lock(artifact_mutex);
+                pending_artifacts = std::move(hits);
+                artifact_has_result = true;
+            }
+            artifact_running.store(false, std::memory_order_release);
+        });
+    }
     StartupState startup;
+    std::vector<hb::disk::StartupDiffItem> startup_diff_rows;
+    bool open_startup_diff_modal = false;
     TriageState triage;
     bool installed_loaded = false;
     std::vector<hb::disk::InstalledApp> installed_apps;
@@ -414,6 +472,9 @@ struct AppState {
     int force_tab = -1;
     PendingPathPick save_snap_pick;
     PendingPathPick diff_snap_pick;
+    PendingPathPick save_startup_base_pick;
+    PendingPathPick diff_startup_base_pick;
+    PendingPathPick save_startup_csv_pick;
 
     // Delete safety modal
     bool open_delete_modal = false;
@@ -458,10 +519,11 @@ struct AppState {
         if (path.empty()) return;
         dup_scanner.clear();
         dup_groups.clear();
+        dup_selected_ids.clear();
         target_path = path;
         selected_node_id = hb::disk::kInvalidNode;
         hovered_tile_node = hb::disk::kInvalidNode;
-        scanner.start(path);
+        scanner.start(path, use_allocated_size);
     }
 
     void invalidate_views() {
@@ -588,10 +650,27 @@ struct AppState {
 } // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] && std::string_view(argv[i]) == "--version") {
+            std::printf("%s\n", hb::kVersion);
+            return 0;
+        }
+    }
+
     AppState app;
     app.portable = hb::is_portable_mode(argc, argv);
     app.elevated = hb::ui::is_running_elevated();
     app.config_dir = hb::resolve_config_dir("Sweep", app.portable);
+    const auto prefs_path = app.config_dir / "prefs.ini";
+    hb::Prefs prefs;
+    prefs.load(prefs_path);
+    app.dark_theme = prefs.get_bool("dark_theme", true);
+    {
+        const std::string exc = prefs.get_string("exclusions", "Windows\\WinSxS;node_modules\\.cache");
+        std::snprintf(app.exclusions_buf, sizeof(app.exclusions_buf), "%s", exc.c_str());
+    }
+    const int init_w = std::clamp(prefs.get_int("win_w", 1240), 960, 2560);
+    const int init_h = std::clamp(prefs.get_int("win_h", 760), 640, 1600);
     app.drives = hb::disk::list_drives();
     if (!app.drives.empty()) {
         app.target_path = app.drives.front().root;
@@ -606,6 +685,9 @@ int main(int argc, char** argv) {
     app.save_csv_pick.wake_event = wake_evt;
     app.save_snap_pick.wake_event = wake_evt;
     app.diff_snap_pick.wake_event = wake_evt;
+    app.save_startup_base_pick.wake_event = wake_evt;
+    app.diff_startup_base_pick.wake_event = wake_evt;
+    app.save_startup_csv_pick.wake_event = wake_evt;
 
     std::string screenshot_path;
     std::string scan_arg;
@@ -628,8 +710,8 @@ int main(int argc, char** argv) {
 
     SDL_Window* window = SDL_CreateWindow(
         window_title.c_str(),
-        1240,
-        760,
+        init_w,
+        init_h,
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window == nullptr) {
         SDL_Quit();
@@ -673,12 +755,14 @@ int main(int argc, char** argv) {
         const bool startup_busy = app.startup.running.load(std::memory_order_acquire);
         const bool triage_busy = app.triage.running.load(std::memory_order_acquire);
         const bool busy = scanning || dup_scanning || cleanup_busy || startup_busy || triage_busy;
-        const int wait_ms = (busy || idle_frames_after_event > 0) ? 16 : 250;
-
+        const bool has_toast = !app.toast_message.empty() && ImGui::GetTime() < app.toast_expire_time;
         SDL_Event ev;
-        if (screenshot_path.empty()
-                ? SDL_WaitEventTimeout(&ev, wait_ms)
-                : SDL_PollEvent(&ev)) {
+        const bool got_ev = !screenshot_path.empty()
+                                ? SDL_PollEvent(&ev)
+                                : ((busy || idle_frames_after_event > 0 || has_toast)
+                                       ? SDL_WaitEventTimeout(&ev, (busy || idle_frames_after_event > 0) ? 16 : 250)
+                                       : SDL_WaitEvent(&ev));
+        if (got_ev) {
             do {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
                 if (ev.type == SDL_EVENT_QUIT) {
@@ -686,6 +770,8 @@ int main(int argc, char** argv) {
                 } else if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                            ev.window.windowID == SDL_GetWindowID(window)) {
                     running = false;
+                } else if (ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+                    hb::ui::handle_dpi_scale_change(window, 15.0f);
                 }
                 needs_redraw = true;
                 idle_frames_after_event = 3;
@@ -761,6 +847,29 @@ int main(int argc, char** argv) {
                 app.open_snap_diff_modal = true;
                 needs_redraw = true;
             }
+            auto take_one = [](PendingPathPick& p) -> std::string {
+                std::lock_guard<std::mutex> lock(p.mutex);
+                if (!p.has_value) return {};
+                p.has_value = false;
+                return std::move(p.path);
+            };
+            if (std::string sbp = take_one(app.save_startup_base_pick); !sbp.empty()) {
+                app.show_toast(hb::disk::save_startup_baseline(app.startup.entries, fs_path_from_utf8(sbp))
+                                   ? ("Saved startup baseline: " + sbp)
+                                   : "Failed to save startup baseline.");
+                needs_redraw = true;
+            }
+            if (std::string dbp = take_one(app.diff_startup_base_pick); !dbp.empty()) {
+                app.startup_diff_rows = hb::disk::diff_startup_baseline(app.startup.entries, fs_path_from_utf8(dbp));
+                app.open_startup_diff_modal = true;
+                needs_redraw = true;
+            }
+            if (std::string scp = take_one(app.save_startup_csv_pick); !scp.empty()) {
+                app.show_toast(hb::disk::export_startup_csv(app.startup.entries, fs_path_from_utf8(scp))
+                                   ? ("Exported startup CSV: " + scp)
+                                   : "Startup CSV export failed.");
+                needs_redraw = true;
+            }
         }
 
         // Cleanup background results
@@ -794,6 +903,19 @@ int main(int argc, char** argv) {
         }
 
         // Startup background results
+        {
+            std::lock_guard<std::mutex> lock(app.artifact_mutex);
+            if (app.artifact_has_result) {
+                app.artifact_hits.clear();
+                for (auto& h : app.pending_artifacts) {
+                    if (!app.is_excluded_path(h.path.string())) app.artifact_hits.push_back(std::move(h));
+                }
+                app.pending_artifacts.clear();
+                app.artifact_has_result = false;
+                app.artifact_scanned = true;
+                needs_redraw = true;
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(app.startup.result_mutex);
             if (app.startup.has_result) {
@@ -923,6 +1045,12 @@ int main(int argc, char** argv) {
                                        kSnapFilters, 2, nullptr, false);
             }
             ImGui::EndDisabled();
+
+            hb::ui::same_line_wrap(92.0f, 6.0f);
+            ImGui::Checkbox("Alloc Size", &app.use_allocated_size);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Use NTFS allocated/compressed size (GetCompressedFileSizeW) on next scan");
+            }
 
 #ifdef _WIN32
             if (!app.elevated) {
@@ -1382,6 +1510,46 @@ int main(int argc, char** argv) {
                 }
 
                 const auto dsnap = app.dup_scanner.snapshot_progress();
+                if (!dup_scanning && !app.dup_groups.empty() && app.tree) {
+                    auto auto_select_keep = [&](int mode) {
+                        app.dup_selected_ids.clear();
+                        for (const auto& g : app.dup_groups) {
+                            std::uint32_t keep = hb::disk::kInvalidNode;
+                            for (std::uint32_t id : g.node_ids) {
+                                if (!app.tree->valid(id) || app.tree->nodes[id].is_deleted()) continue;
+                                if (keep == hb::disk::kInvalidNode) { keep = id; continue; }
+                                const auto& n = app.tree->nodes[id];
+                                const auto& k = app.tree->nodes[keep];
+                                if (mode == 0 && n.mtime_unix > k.mtime_unix) keep = id; // newest
+                                else if (mode == 1 && n.mtime_unix < k.mtime_unix) keep = id; // oldest
+                                else if (mode == 2 && app.tree->full_path(id).size() < app.tree->full_path(keep).size()) keep = id; // shortest
+                            }
+                            for (std::uint32_t id : g.node_ids) {
+                                if (!app.tree->valid(id) || app.tree->nodes[id].is_deleted() || id == keep) continue;
+                                const std::string fp = app.tree->full_path(id);
+                                if (!hb::disk::is_protected_system_path(fp) && !app.is_excluded_path(fp)) {
+                                    app.dup_selected_ids.insert(id);
+                                }
+                            }
+                        }
+                    };
+                    hb::ui::same_line_wrap(96.0f, 6.0f);
+                    if (ImGui::SmallButton("Keep Newest")) auto_select_keep(0);
+                    hb::ui::same_line_wrap(92.0f, 4.0f);
+                    if (ImGui::SmallButton("Keep Oldest")) auto_select_keep(1);
+                    hb::ui::same_line_wrap(100.0f, 4.0f);
+                    if (ImGui::SmallButton("Keep Shortest")) auto_select_keep(2);
+                    hb::ui::same_line_wrap(92.0f, 4.0f);
+                    if (ImGui::SmallButton("Exclusions...")) app.open_exclusions_modal = true;
+                    if (!app.dup_selected_ids.empty()) {
+                        hb::ui::same_line_wrap(138.0f, 6.0f);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.24f, 0.26f, 1.0f));
+                        char rlbl[64];
+                        std::snprintf(rlbl, sizeof(rlbl), "Recycle Selected (%zu)", app.dup_selected_ids.size());
+                        if (ImGui::SmallButton(rlbl)) app.open_dup_batch_recycle = true;
+                        ImGui::PopStyleColor();
+                    }
+                }
                 if (dsnap.running) {
                     ImGui::SameLine();
                     ImGui::Text("Stage %d/3 · %s candidates · %s checked · %s groups (%s reclaimable)",
@@ -1421,6 +1589,14 @@ int main(int argc, char** argv) {
                                 const std::string full = app.tree->full_path(id);
                                 const bool prot = hb::disk::is_protected_system_path(full);
                                 ImGui::PushID(static_cast<int>(id));
+                                bool dsel = app.dup_selected_ids.count(id) != 0;
+                                ImGui::BeginDisabled(prot);
+                                if (ImGui::Checkbox("##dsel", &dsel)) {
+                                    if (dsel) app.dup_selected_ids.insert(id);
+                                    else app.dup_selected_ids.erase(id);
+                                }
+                                ImGui::EndDisabled();
+                                ImGui::SameLine(0.0f, 4.0f);
                                 if (ImGui::SmallButton("Reveal")) {
                                     hb::ui::reveal_in_file_manager(fs_path_from_utf8(full));
                                 }
@@ -1468,6 +1644,16 @@ int main(int argc, char** argv) {
                     app.cleanup.start_analyze();
                 }
                 ImGui::EndDisabled();
+
+                ImGui::SameLine();
+                const bool art_busy = app.artifact_running.load(std::memory_order_acquire);
+                ImGui::BeginDisabled(art_busy || app.target_path.empty());
+                if (ImGui::Button(art_busy ? "Scanning..." : "Scan Dev / Empty")) {
+                    app.start_artifact_scan(app.target_path);
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::Button("Exclusions...")) app.open_exclusions_modal = true;
 
                 ImGui::SameLine();
                 ImGui::BeginDisabled(cleanup_busy || selected_count == 0);
@@ -1520,7 +1706,11 @@ int main(int argc, char** argv) {
                             app.cleanup.selected[i] = checked;
                         }
                         ImGui::TableSetColumnIndex(1);
-                        ImGui::TextUnformatted(t.name.c_str());
+                        if (ImGui::Selectable(t.name.c_str(), false)) {
+                            app.cleanup_preview_title = t.name;
+                            app.cleanup_preview_rows = hb::disk::preview_cleanup_target(t, 25);
+                            app.open_cleanup_preview = true;
+                        }
                         if (ImGui::IsItemHovered()) {
                             ImGui::BeginTooltip();
                             ImGui::TextWrapped("%s", t.description.c_str());
@@ -1542,6 +1732,34 @@ int main(int argc, char** argv) {
                         ImGui::PopID();
                     }
                     ImGui::EndTable();
+                }
+
+                if (app.artifact_scanned || !app.artifact_hits.empty()) {
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme),
+                                       "Empty Folders & Dev Build Artifacts (%zu)", app.artifact_hits.size());
+                    int recycle_idx = -1;
+                    for (int ai = 0; ai < static_cast<int>(app.artifact_hits.size()); ++ai) {
+                        const auto& h = app.artifact_hits[ai];
+                        ImGui::PushID(8000 + ai);
+                        if (ImGui::SmallButton("Recycle")) recycle_idx = ai;
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("[%s · %s]", h.kind.c_str(), hb::format_bytes(h.bytes).c_str());
+                        ImGui::SameLine();
+                        ImGui::TextUnformatted(h.path.string().c_str());
+                        ImGui::PopID();
+                    }
+                    if (recycle_idx >= 0) {
+                        std::string err;
+                        const std::string rp = app.artifact_hits[recycle_idx].path.string();
+                        if (!hb::disk::is_protected_system_path(rp) && hb::ui::move_to_recycle_bin(rp, &err)) {
+                            app.show_toast("Recycled artifact: " + rp);
+                            app.artifact_hits.erase(app.artifact_hits.begin() + recycle_idx);
+                        } else {
+                            app.show_toast("Recycle skipped: " + (err.empty() ? "protected path" : err));
+                        }
+                    }
                 }
                 ImGui::EndChild();
                 ImGui::EndTabItem();
@@ -1570,6 +1788,21 @@ int main(int argc, char** argv) {
                 hb::ui::same_line_wrap(170.0f, 8.0f);
                 if (ImGui::Checkbox("Show Microsoft Tasks", &app.startup.include_ms_tasks) && !startup_busy) {
                     app.startup.start_scan(app.startup.include_ms_tasks);
+                }
+                hb::ui::same_line_wrap(100.0f, 8.0f);
+                if (ImGui::SmallButton("Save Baseline")) {
+                    static constexpr SDL_DialogFileFilter kSnap[] = {{"Startup Baseline", "hbstart"}, {"All files", "*"}};
+                    SDL_ShowSaveFileDialog(on_path_picked, &app.save_startup_base_pick, window, kSnap, 2, "startup_baseline.hbstart");
+                }
+                hb::ui::same_line_wrap(92.0f, 4.0f);
+                if (ImGui::SmallButton("Diff Baseline")) {
+                    static constexpr SDL_DialogFileFilter kSnap[] = {{"Startup Baseline", "hbstart"}, {"All files", "*"}};
+                    SDL_ShowOpenFileDialog(on_path_picked, &app.diff_startup_base_pick, window, kSnap, 2, nullptr, false);
+                }
+                hb::ui::same_line_wrap(80.0f, 4.0f);
+                if (ImGui::SmallButton("Export CSV")) {
+                    static constexpr SDL_DialogFileFilter kCsv[] = {{"CSV files", "csv"}, {"All files", "*"}};
+                    SDL_ShowSaveFileDialog(on_path_picked, &app.save_startup_csv_pick, window, kCsv, 2, "startup_entries.csv");
                 }
 
                 std::size_t en_cnt = 0, uns_cnt = 0, miss_cnt = 0;
@@ -1754,6 +1987,107 @@ int main(int argc, char** argv) {
 
             ImGui::EndTabBar();
         }
+
+        if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F1)) app.open_shortcuts = true;
+
+        // Exclusions Modal
+        if (app.open_exclusions_modal) {
+            ImGui::OpenPopup("ExclusionsModal");
+            app.open_exclusions_modal = false;
+        }
+        if (ImGui::BeginPopupModal("ExclusionsModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Excluded Path Substrings (semicolon-separated):");
+            ImGui::TextDisabled("Matching paths are skipped by duplicate auto-selection & dev/empty artifact scans.");
+            ImGui::SetNextItemWidth(480.0f);
+            ImGui::InputText("##excl", app.exclusions_buf, sizeof(app.exclusions_buf));
+            if (ImGui::Button("Done", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+
+        // Cleanup Preview Modal
+        if (app.open_cleanup_preview) {
+            ImGui::OpenPopup("CleanupPreviewModal");
+            app.open_cleanup_preview = false;
+        }
+        if (ImGui::BeginPopupModal("CleanupPreviewModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::Text("Top 25 Files in: %s", app.cleanup_preview_title.c_str());
+            ImGui::Separator();
+            ImGui::BeginChild("CPList", ImVec2(680.0f, 280.0f), true);
+            if (app.cleanup_preview_rows.empty()) {
+                ImGui::TextDisabled("No individual files to preview (empty or Recycle Bin).");
+            } else {
+                for (const auto& f : app.cleanup_preview_rows) {
+                    ImGui::Text("%-10s  %s", hb::format_bytes(f.bytes).c_str(), f.path.string().c_str());
+                }
+            }
+            ImGui::EndChild();
+            if (ImGui::Button("Close", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+
+        // Startup Diff Modal
+        if (app.open_startup_diff_modal) {
+            ImGui::OpenPopup("StartupDiffModal");
+            app.open_startup_diff_modal = false;
+        }
+        if (ImGui::BeginPopupModal("StartupDiffModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::Text("Startup Changes vs. Baseline (%zu)", app.startup_diff_rows.size());
+            ImGui::Separator();
+            ImGui::BeginChild("SDList", ImVec2(700.0f, 280.0f), true);
+            if (app.startup_diff_rows.empty()) {
+                ImGui::TextDisabled("No startup changes detected.");
+            } else {
+                for (const auto& d : app.startup_diff_rows) {
+                    const ImVec4 col = (d.status == "ADDED") ? hb::ui::warn_fg(app.dark_theme)
+                                     : (d.status == "REMOVED") ? hb::ui::ok_fg(app.dark_theme)
+                                                               : hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme);
+                    ImGui::TextColored(col, "[%s]", d.status.c_str());
+                    ImGui::SameLine(96.0f);
+                    ImGui::Text("%s (%s) - %s", d.name.c_str(), d.source.c_str(), d.detail.c_str());
+                }
+            }
+            ImGui::EndChild();
+            if (ImGui::Button("Close", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+
+        // Batch Duplicate Recycle Modal
+        if (app.open_dup_batch_recycle) {
+            ImGui::OpenPopup("DupBatchRecycleModal");
+            app.open_dup_batch_recycle = false;
+        }
+        if (ImGui::BeginPopupModal("DupBatchRecycleModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::Text("Move %zu selected duplicate files to Recycle Bin? (Recoverable)", app.dup_selected_ids.size());
+            ImGui::Separator();
+            if (ImGui::Button("Move All to Recycle Bin", ImVec2(190, 0)) && app.tree) {
+                int moved = 0, failed = 0;
+                for (std::uint32_t id : app.dup_selected_ids) {
+                    if (!app.tree->valid(id) || app.tree->nodes[id].is_deleted()) continue;
+                    std::string err;
+                    if (hb::ui::move_to_recycle_bin(fs_path_from_utf8(app.tree->full_path(id)), &err)) {
+                        app.tree->mark_deleted_and_recompute(id);
+                        app.remove_deleted_from_dups(id);
+                        ++moved;
+                    } else {
+                        ++failed;
+                    }
+                }
+                app.dup_selected_ids.clear();
+                app.invalidate_views();
+                app.show_toast("Recycled " + std::to_string(moved) + " duplicate(s)" +
+                               (failed > 0 ? (" (" + std::to_string(failed) + " skipped).") : "."));
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+
+        static constexpr hb::ui::ShortcutEntry kSweepKeys[] = {
+            {"F1", "Show keyboard shortcuts"},
+            {"Esc", "Close active modal"},
+        };
+        hb::ui::draw_shortcuts_modal(app.open_shortcuts, "HazardBytes Sweep", kSweepKeys, std::size(kSweepKeys));
 
         // Snapshot Diff Modal
         if (app.open_snap_diff_modal) {
@@ -2054,6 +2388,18 @@ int main(int argc, char** argv) {
         if (screenshot_path.empty()) SDL_RenderPresent(renderer);
     }
 
+    if (screenshot_path.empty()) {
+        int ww = 1240, wh = 760;
+        SDL_GetWindowSize(window, &ww, &wh);
+        prefs.set_bool("dark_theme", app.dark_theme);
+        prefs.set_string("exclusions", app.exclusions_buf);
+        prefs.set_int("win_w", ww);
+        prefs.set_int("win_h", wh);
+        prefs.save(prefs_path);
+    }
+
+    app.artifact_cancel.store(true, std::memory_order_relaxed);
+    if (app.artifact_worker.joinable()) app.artifact_worker.join();
     app.dup_scanner.cancel();
     app.scanner.cancel();
     ImGui_ImplSDLRenderer3_Shutdown();

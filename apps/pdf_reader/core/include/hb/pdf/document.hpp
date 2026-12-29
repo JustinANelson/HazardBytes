@@ -57,6 +57,7 @@ enum class MarkupKind : std::uint8_t {
     MeasureLine = 8,
     AreaPolygon = 9,
     CountPin = 10,
+    Callout = 11,
 };
 
 const char* markup_kind_name(MarkupKind kind);
@@ -103,7 +104,8 @@ public:
 
     bool save_copy(const std::filesystem::path& out_path,
                    const std::vector<MarkupItem>& markups,
-                   std::string* error_out = nullptr) const;
+                   std::string* error_out = nullptr,
+                   bool flatten = false) const;
     bool export_page_png(int page_index,
                          float scale,
                          int rotation_steps,
@@ -129,12 +131,15 @@ private:
 
 // Pure geometry & comparison helpers (shared by UI canvas and PDF export)
 std::vector<std::pair<float, float>> generate_revision_cloud_points(PdfRect rect, float arc_radius = 10.0f);
+std::pair<float, float> snap_point_ortho(float x0, float y0, float x1, float y1);
 std::pair<float, float> compute_polygon_area_perimeter_pts(const std::vector<std::pair<float, float>>& pts);
 std::string format_area_perimeter(float area_pts2, float perim_pts, float pts_per_unit, bool metric);
 std::string format_measurement(float pdf_dist_pts, float pts_per_unit, bool metric);
 PageBitmap compute_visual_diff(const PageBitmap& rev_a, const PageBitmap& rev_b);
 
-bool export_markups_csv(const std::vector<MarkupItem>& markups, const std::filesystem::path& out_path);
+bool export_markups_csv(const std::vector<MarkupItem>& markups,
+                        const std::filesystem::path& out_path,
+                        const std::vector<BookmarkItem>& bookmarks = {});
 bool export_markups_markdown(const std::vector<MarkupItem>& markups,
                              std::string_view doc_name,
                              const std::filesystem::path& out_path);

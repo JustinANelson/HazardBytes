@@ -349,6 +349,91 @@ void analyze_cleanup_targets(std::vector<CleanupTarget>& targets, std::atomic<bo
     }
 }
 
+std::vector<CleanupFilePreview> preview_cleanup_target(const CleanupTarget& target, std::size_t limit) {
+    std::vector<CleanupFilePreview> out;
+    if (target.is_recycle_bin || limit == 0) return out;
+    for (const auto& root : target.paths) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(root, ec) || ec) continue;
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec);
+             it != std::filesystem::recursive_directory_iterator(); ++it) {
+            if (ec) { ec.clear(); continue; }
+            if (!it->is_regular_file(ec) || ec) { ec.clear(); continue; }
+            if (!target.filename_prefix.empty()) {
+                const std::string fn = it->path().filename().string();
+                if (fn.size() < target.filename_prefix.size()) continue;
+                bool match = true;
+                for (std::size_t i = 0; i < target.filename_prefix.size(); ++i) {
+                    if (std::tolower(static_cast<unsigned char>(fn[i])) !=
+                        std::tolower(static_cast<unsigned char>(target.filename_prefix[i]))) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (!match) continue;
+            }
+            const auto sz = it->file_size(ec);
+            if (ec) { ec.clear(); continue; }
+            out.push_back(CleanupFilePreview{it->path(), sz});
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const CleanupFilePreview& a, const CleanupFilePreview& b) {
+        return a.bytes > b.bytes;
+    });
+    if (out.size() > limit) out.resize(limit);
+    return out;
+}
+
+std::vector<ArtifactHit> find_empty_and_dev_artifacts(const std::filesystem::path& root,
+                                                      std::size_t max_hits,
+                                                      std::atomic<bool>* cancel_flag) {
+    std::vector<ArtifactHit> out;
+    if (root.empty() || max_hits == 0 || is_protected_system_path(root.string())) return out;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root, ec) || ec) return out;
+
+    auto is_dev_artifact = [](std::string_view name) -> bool {
+        return name == "node_modules" || name == "__pycache__" || name == ".vs" ||
+               name == "target" || name == "dist" || name == "build";
+    };
+
+    std::filesystem::recursive_directory_iterator it(
+        root, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) break;
+        if (out.size() >= max_hits) break;
+        std::error_code st_ec;
+        const auto st = it->symlink_status(st_ec);
+        if (st_ec || std::filesystem::is_symlink(st)) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (!std::filesystem::is_directory(st)) continue;
+
+        const std::string fname = it->path().filename().string();
+        if (is_dev_artifact(fname)) {
+            std::uint64_t bytes = 0, files = 0;
+            measure_dir(it->path(), {}, bytes, files, cancel_flag);
+            out.push_back(ArtifactHit{it->path(), fname, bytes});
+            it.disable_recursion_pending();
+            continue;
+        }
+
+        std::error_code em_ec;
+        if (std::filesystem::is_empty(it->path(), em_ec) && !em_ec) {
+            out.push_back(ArtifactHit{it->path(), "Empty Folder", 0});
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const ArtifactHit& a, const ArtifactHit& b) {
+        if (a.bytes != b.bytes) return a.bytes > b.bytes;
+        return a.path.string() < b.path.string();
+    });
+    return out;
+}
+
 CleanupReport clean_target(const CleanupTarget& target, std::atomic<bool>* cancel_flag) {
     CleanupReport report{};
     if (target.is_recycle_bin) {

@@ -15,6 +15,7 @@ else()
 endif()
 
 target_link_libraries(hb_convert PRIVATE hb_convert_core hb_ui hb_common)
+hb_apply_win32_resources(hb_convert "HazardBytes Convert" "Offline batch image resizer, compressor & EXIF stripper")
 
 add_executable(hb_convert_tests tests/convert_tests.cpp)
 target_link_libraries(hb_convert_tests PRIVATE hb_convert_core hb_common)

@@ -1,5 +1,6 @@
 #include "hb/drop/drop.hpp"
 #include "hb/portable.hpp"
+#include "hb/prefs.hpp"
 #include "hb/ui/platform.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
@@ -11,7 +12,9 @@
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -25,6 +28,38 @@ namespace {
 
 std::filesystem::path fs_path_from_utf8(std::string_view s) {
     return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+void draw_qr_card(const hb::drop::QrMatrix& qr, const char* caption, bool dark) {
+    if (qr.size <= 0) return;
+    constexpr float kQuiet = 2.0f;
+    const float avail_w = ImGui::GetContentRegionAvail().x;
+    const float target_px = std::clamp(avail_w - 16.0f, 108.0f, 172.0f);
+    const float cell = std::max(2.0f, std::floor(target_px / (static_cast<float>(qr.size) + kQuiet * 2.0f)));
+    const float side = cell * (static_cast<float>(qr.size) + kQuiet * 2.0f);
+
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(side, side));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    // High-contrast light backing for reliable phone-camera scanning on dark & light themes
+    dl->AddRectFilled(p, ImVec2(p.x + side, p.y + side), IM_COL32(236, 234, 228, 255), 3.0f);
+    dl->AddRect(p, ImVec2(p.x + side, p.y + side),
+                dark ? IM_COL32(245, 166, 35, 220) : IM_COL32(100, 96, 86, 220), 3.0f, 0, 1.5f);
+    const ImU32 dark_mod = IM_COL32(18, 17, 16, 255);
+    const float ox = p.x + kQuiet * cell;
+    const float oy = p.y + kQuiet * cell;
+    for (int y = 0; y < qr.size; ++y) {
+        for (int x = 0; x < qr.size; ++x) {
+            if (qr.at(x, y)) {
+                dl->AddRectFilled(ImVec2(ox + x * cell, oy + y * cell),
+                                  ImVec2(ox + (x + 1) * cell, oy + (y + 1) * cell),
+                                  dark_mod);
+            }
+        }
+    }
+    if (caption && *caption) {
+        ImGui::TextDisabled("%s", caption);
+    }
 }
 
 struct PendingPick {
@@ -66,7 +101,8 @@ struct SendJob {
     void start_batch(std::string host,
                      std::uint16_t port,
                      std::string pin,
-                     std::vector<std::filesystem::path> paths) {
+                     std::vector<std::filesystem::path> paths,
+                     bool encrypt) {
         if (running.load()) return;
         if (worker.joinable()) worker.join();
         progress.reset();
@@ -75,14 +111,14 @@ struct SendJob {
             has_done = false;
         }
         running.store(true, std::memory_order_release);
-        worker = std::thread([this, host = std::move(host), port, pin = std::move(pin), paths = std::move(paths)]() {
-            const auto r = hb::drop::send_batch(host, port, pin, paths, &progress);
+        worker = std::thread([this, host = std::move(host), port, pin = std::move(pin), paths = std::move(paths), encrypt]() {
+            const auto r = hb::drop::send_batch(host, port, pin, paths, &progress, encrypt);
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (r.ok) {
                     done_msg = "Sent " + std::to_string(r.files_sent) + " file(s)" +
                                (r.files_skipped > 0 ? (", " + std::to_string(r.files_skipped) + " skipped identical") : "") +
-                               " (" + hb::format_bytes(r.bytes_sent) + ", SHA-256 verified).";
+                               " (" + hb::format_bytes(r.bytes_sent) + (encrypt ? ", AES-256-GCM" : "") + ", SHA-256 verified).";
                 } else {
                     done_msg = "Send failed: " + r.error;
                 }
@@ -91,18 +127,95 @@ struct SendJob {
             running.store(false, std::memory_order_release);
         });
     }
+
+    void start_clipboard_image(std::string host, std::uint16_t port, std::string pin, bool encrypt) {
+        if (running.load()) return;
+        if (worker.joinable()) worker.join();
+        progress.reset();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            has_done = false;
+        }
+        running.store(true, std::memory_order_release);
+        worker = std::thread([this, host = std::move(host), port, pin = std::move(pin), encrypt]() {
+            const auto r = hb::drop::send_clipboard_image(host, port, pin, &progress, encrypt);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                done_msg = r.ok ? ("Beamed clipboard image (" + hb::format_bytes(r.bytes_sent) +
+                                   (encrypt ? ", AES-256-GCM" : "") + ", SHA-256 verified).")
+                                : ("Clipboard image failed: " + r.error);
+                has_done = true;
+            }
+            running.store(false, std::memory_order_release);
+        });
+    }
 };
+
+struct SavedPeer {
+    std::string label;
+    std::string ip;
+    int port = hb::drop::kDefaultPort;
+};
+
+std::vector<SavedPeer> parse_saved_peers(std::string_view raw) {
+    std::vector<SavedPeer> out;
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+        const std::size_t semi = raw.find(';', pos);
+        const std::string_view item = (semi == std::string_view::npos) ? raw.substr(pos) : raw.substr(pos, semi - pos);
+        const std::size_t p1 = item.find('|');
+        const std::size_t p2 = (p1 != std::string_view::npos) ? item.find('|', p1 + 1) : std::string_view::npos;
+        if (p1 != std::string_view::npos && p2 != std::string_view::npos) {
+            SavedPeer sp;
+            sp.label = std::string(item.substr(0, p1));
+            sp.ip = std::string(item.substr(p1 + 1, p2 - p1 - 1));
+            try { sp.port = std::stoi(std::string(item.substr(p2 + 1))); } catch (...) {}
+            if (!sp.ip.empty()) out.push_back(std::move(sp));
+        }
+        if (semi == std::string_view::npos) break;
+        pos = semi + 1;
+    }
+    return out;
+}
+
+std::string serialize_saved_peers(const std::vector<SavedPeer>& peers) {
+    std::string out;
+    for (std::size_t i = 0; i < peers.size(); ++i) {
+        if (i > 0) out.push_back(';');
+        out += peers[i].label + "|" + peers[i].ip + "|" + std::to_string(peers[i].port);
+    }
+    return out;
+}
 
 } // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] && std::string_view(argv[i]) == "--version") {
+            std::printf("%s\n", hb::kVersion);
+            return 0;
+        }
+    }
+
     const bool portable = hb::is_portable_mode(argc, argv);
+    const auto prefs_path = hb::resolve_config_dir("Drop", portable) / "prefs.ini";
+    hb::Prefs prefs;
+    prefs.load(prefs_path);
+    bool dark = prefs.get_bool("dark_theme", true);
+    int conflict_idx = std::clamp(prefs.get_int("conflict_policy", 0), 0, 2);
+    bool encrypt_tx = prefs.get_bool("encrypt_tx", true);
+    std::vector<SavedPeer> saved_peers = parse_saved_peers(prefs.get_string("recent_peers"));
+    int listen_port = std::clamp(prefs.get_int("listen_port", hb::drop::kDefaultPort), 1024, 65535);
+    const int init_w = std::clamp(prefs.get_int("win_w", 1040), 860, 2560);
+    const int init_h = std::clamp(prefs.get_int("win_h", 680), 580, 1600);
+
     std::string screenshot_path;
     bool demo_verify = false;
     for (int i = 1; i < argc; ++i) {
         if (!argv[i]) continue;
         const std::string_view a(argv[i]);
         if (a == "--demo-verify") demo_verify = true;
+        else if (a == "--light") dark = false;
         else if (a == "--screenshot" && i + 1 < argc) screenshot_path = argv[++i];
     }
 
@@ -113,7 +226,7 @@ int main(int argc, char** argv) {
     PendingPick save_dir_pick{.wake_event = wake_evt};
 
     std::string title = std::string("HazardBytes Drop v") + hb::kVersion + (portable ? " [Portable]" : "");
-    SDL_Window* window = SDL_CreateWindow(title.c_str(), 1020, 650, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    SDL_Window* window = SDL_CreateWindow(title.c_str(), init_w, init_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window) SDL_SetWindowMinimumSize(window, 860, 580);
     SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, screenshot_path.empty() ? nullptr : "software") : nullptr;
     if (!renderer && window) renderer = SDL_CreateRenderer(window, nullptr);
@@ -122,8 +235,9 @@ int main(int argc, char** argv) {
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
-    ImGui::GetIO().IniFilename = nullptr;
-    bool dark = true;
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.IniFilename = nullptr;
     hb::ui::load_system_fonts(15.0f);
     hb::ui::apply_theme(dark, hb::ui::kAccentDrop);
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
@@ -131,9 +245,11 @@ int main(int argc, char** argv) {
 
     auto adapters = hb::drop::list_local_adapters();
     int adapter_idx = 0;
-    int listen_port = hb::drop::kDefaultPort;
     char rx_pin[16] = "4821";
-    bool skip_existing = true;
+    bool show_qr = false;
+    bool open_shortcuts = false;
+    std::string qr_cached_payload;
+    hb::drop::QrMatrix qr_cached_matrix;
     std::filesystem::path save_dir = portable ? (hb::get_executable_dir() / "received")
                                               : (std::filesystem::temp_directory_path() / "HazardBytesDrop");
     char tx_host[64] = "192.168.1.50";
@@ -152,18 +268,32 @@ int main(int argc, char** argv) {
     }
     SendJob send_job;
 
-    std::string toast = "Zero-account, offline LAN-only transfer with adapter picker, UDP discovery & SHA-256.";
+    std::string toast = "LAN-only transfer with QR pairing, .part resume, clipboard image beam & SHA-256.";
     if (demo_verify) {
-        toast = "Ready on " + adapters.front().ipv4 + ":45890 (LAN-first adapter sorting active).";
+        show_qr = true;
+        toast = "Ready on " + adapters.front().ipv4 + ":" + std::to_string(listen_port) +
+                " (HBD3 AES-256-GCM, QR pairing, .part resume & Ctrl+V image beam ready).";
     }
+
+    static constexpr hb::ui::ShortcutEntry kShortcuts[] = {
+        {"Ctrl+V", "Beam clipboard image (CF_DIB -> PNG)"},
+        {"Drag & Drop", "Send dropped files/folders immediately"},
+        {"F1", "Show keyboard shortcuts"},
+    };
 
     bool running = true, needs_redraw = true;
     int idle_frames = screenshot_path.empty() ? 2 : 6, frame_counter = 0;
 
     while (running) {
         const bool send_busy = send_job.running.load(std::memory_order_acquire);
+        const bool listening = server.is_running();
         SDL_Event ev;
-        if (screenshot_path.empty() ? SDL_WaitEventTimeout(&ev, (send_busy || idle_frames > 0) ? 16 : 250) : SDL_PollEvent(&ev)) {
+        const bool want_poll = !screenshot_path.empty();
+        const bool wait_short = send_busy || idle_frames > 0;
+        const bool got_ev = want_poll ? SDL_PollEvent(&ev)
+                                      : (wait_short ? SDL_WaitEventTimeout(&ev, 16)
+                                                    : (listening ? SDL_WaitEventTimeout(&ev, 250) : SDL_WaitEvent(&ev)));
+        if (got_ev) {
             do {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
                 if (ev.type == SDL_EVENT_QUIT ||
@@ -171,7 +301,10 @@ int main(int argc, char** argv) {
                     running = false;
                 } else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data && !send_busy) {
                     send_job.start_batch(tx_host, static_cast<std::uint16_t>(tx_port), tx_pin,
-                                         {fs_path_from_utf8(ev.drop.data)});
+                                         {fs_path_from_utf8(ev.drop.data)}, encrypt_tx);
+                } else if (ev.type == SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED ||
+                           ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+                    hb::ui::handle_dpi_scale_change(window, 15.0f);
                 }
                 needs_redraw = true;
                 idle_frames = 3;
@@ -184,7 +317,7 @@ int main(int argc, char** argv) {
             if (send_file_pick.has_value) {
                 std::vector<std::filesystem::path> batch;
                 for (const auto& s : send_file_pick.paths) batch.push_back(fs_path_from_utf8(s));
-                send_job.start_batch(tx_host, static_cast<std::uint16_t>(tx_port), tx_pin, std::move(batch));
+                send_job.start_batch(tx_host, static_cast<std::uint16_t>(tx_port), tx_pin, std::move(batch), encrypt_tx);
                 send_file_pick.has_value = false;
                 needs_redraw = true;
             }
@@ -193,7 +326,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lock(send_dir_pick.mutex);
             if (send_dir_pick.has_value) {
                 send_job.start_batch(tx_host, static_cast<std::uint16_t>(tx_port), tx_pin,
-                                     {fs_path_from_utf8(send_dir_pick.paths.front())});
+                                     {fs_path_from_utf8(send_dir_pick.paths.front())}, encrypt_tx);
                 send_dir_pick.has_value = false;
                 needs_redraw = true;
             }
@@ -223,6 +356,11 @@ int main(int argc, char** argv) {
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
+
+        if (ImGui::IsKeyPressed(ImGuiKey_F1)) open_shortcuts = true;
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V) && !io.WantTextInput && !send_busy) {
+            send_job.start_clipboard_image(tx_host, static_cast<std::uint16_t>(tx_port), tx_pin, encrypt_tx);
+        }
 
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->WorkPos);
@@ -262,14 +400,24 @@ int main(int argc, char** argv) {
             if (hb::ui::fonts().mono) ImGui::PushFont(hb::ui::fonts().mono);
             ImGui::SetNextItemWidth(148.0f);
             ImGui::InputInt("Port", &listen_port);
+            listen_port = std::clamp(listen_port, 1024, 65535);
             ImGui::SetNextItemWidth(148.0f);
             ImGui::InputText("PIN (shared)", rx_pin, sizeof(rx_pin));
             if (hb::ui::fonts().mono) ImGui::PopFont();
 
-            ImGui::Checkbox("Skip identical files (SHA-256)", &skip_existing);
+            static constexpr const char* kConflictLabels[] = {"Skip Identical", "Auto-Rename (1)", "Overwrite"};
+            ImGui::SetNextItemWidth(160.0f);
+            ImGui::Combo("If exists", &conflict_idx, kConflictLabels, 3);
             if (ImGui::Button("Save Folder...")) {
                 SDL_ShowOpenFolderDialog(on_picked, &save_dir_pick, window, save_dir.string().c_str(), false);
             }
+            ImGui::SameLine();
+            if (show_qr) {
+                ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
+            }
+            if (ImGui::Button(show_qr ? "Hide QR" : "Show QR")) show_qr = !show_qr;
+            if (show_qr) ImGui::PopStyleColor(2);
             ImGui::SameLine();
             ImGui::TextDisabled("%s", save_dir.filename().string().c_str());
 
@@ -285,12 +433,35 @@ int main(int argc, char** argv) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
                 if (ImGui::Button("Start Listening", ImVec2(-1.0f, 0))) {
                     std::string err;
-                    const bool ok = server.start(static_cast<std::uint16_t>(listen_port), rx_pin, save_dir, &err, skip_existing);
+                    const auto pol = static_cast<hb::drop::ConflictPolicy>(conflict_idx);
+                    const bool ok = server.start(static_cast<std::uint16_t>(listen_port), rx_pin, save_dir, &err,
+                                                 pol == hb::drop::ConflictPolicy::SkipIdentical, pol);
                     discovery.set_announce(ok, static_cast<std::uint16_t>(listen_port));
                     toast = ok ? ("Listening on " + adapters[adapter_idx].ipv4 + ":" + std::to_string(listen_port))
                                : ("Server error: " + err);
                 }
                 ImGui::PopStyleColor(2);
+            }
+
+            if (show_qr) {
+                const std::string payload = "HBDROP|" + adapters[adapter_idx].ipv4 + "|" +
+                                            std::to_string(listen_port) + "|" + rx_pin;
+                if (payload != qr_cached_payload) {
+                    qr_cached_payload = payload;
+                    qr_cached_matrix = hb::drop::generate_qr_code(payload);
+                }
+                ImGui::Spacing();
+                draw_qr_card(qr_cached_matrix, payload.c_str(), dark);
+            }
+
+            {
+                const std::uint64_t rtot = server.receive_progress().bytes_total.load();
+                if (rtot > 0) {
+                    const std::uint64_t rdone = server.receive_progress().bytes_done.load();
+                    const float rf = std::clamp(static_cast<float>(rdone) / static_cast<float>(rtot), 0.0f, 1.0f);
+                    const std::string rname = server.active_receive_name();
+                    ImGui::ProgressBar(rf, ImVec2(-1.0f, 0.0f), ("Receiving " + rname).c_str());
+                }
             }
 
             ImGui::Separator();
@@ -323,9 +494,32 @@ int main(int argc, char** argv) {
             ImGui::InputText("Target IP", tx_host, sizeof(tx_host));
             ImGui::SetNextItemWidth(148.0f);
             ImGui::InputInt("Peer Port", &tx_port);
+            tx_port = std::clamp(tx_port, 1, 65535);
             ImGui::SetNextItemWidth(148.0f);
             ImGui::InputText("Peer PIN", tx_pin, sizeof(tx_pin));
             if (hb::ui::fonts().mono) ImGui::PopFont();
+            ImGui::Checkbox("Encrypt (AES-256-GCM)", &encrypt_tx);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+ Pin Peer") && tx_host[0] != '\0') {
+                bool exists = false;
+                for (const auto& sp : saved_peers) if (sp.ip == tx_host && sp.port == tx_port) exists = true;
+                if (!exists) {
+                    saved_peers.push_back(SavedPeer{tx_host, tx_host, tx_port});
+                    if (saved_peers.size() > 6) saved_peers.erase(saved_peers.begin());
+                }
+            }
+            if (!saved_peers.empty()) {
+                ImGui::TextDisabled("Saved:");
+                for (std::size_t si = 0; si < saved_peers.size(); ++si) {
+                    ImGui::SameLine(0.0f, 4.0f);
+                    ImGui::PushID(static_cast<int>(7000 + si));
+                    if (ImGui::SmallButton(saved_peers[si].label.c_str())) {
+                        std::snprintf(tx_host, sizeof(tx_host), "%s", saved_peers[si].ip.c_str());
+                        tx_port = saved_peers[si].port;
+                    }
+                    ImGui::PopID();
+                }
+            }
 
             const auto peers = discovery.peers();
             if (!peers.empty()) {
@@ -344,26 +538,50 @@ int main(int argc, char** argv) {
             }
 
             ImGui::BeginDisabled(send_busy);
-            if (ImGui::Button("Send Files...", ImVec2((ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f, 0))) {
+            const float half_w = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
+            if (ImGui::Button("Send Files...", ImVec2(half_w, 0))) {
                 SDL_ShowOpenFileDialog(on_picked, &send_file_pick, window, nullptr, 0, nullptr, true);
             }
             ImGui::SameLine(0.0f, 8.0f);
             if (ImGui::Button("Send Folder...", ImVec2(-1.0f, 0))) {
                 SDL_ShowOpenFolderDialog(on_picked, &send_dir_pick, window, nullptr, false);
             }
+            if (ImGui::Button("Send Image (Ctrl+V)", ImVec2(-1.0f, 0))) {
+                send_job.start_clipboard_image(tx_host, static_cast<std::uint16_t>(tx_port), tx_pin, encrypt_tx);
+            }
             ImGui::EndDisabled();
 
             if (send_busy) {
                 const std::uint64_t bd = send_job.progress.bytes_done.load();
                 const std::uint64_t bt = send_job.progress.bytes_total.load();
+                const double bps = send_job.progress.bytes_per_sec.load();
+                const bool is_paused = send_job.progress.paused.load();
                 const float frac = bt > 0 ? static_cast<float>(static_cast<double>(bd) / static_cast<double>(bt)) : 0.0f;
-                char ptxt[96];
-                std::snprintf(ptxt, sizeof(ptxt), "File %d/%d  (%s / %s)",
-                              send_job.progress.files_done.load(),
-                              send_job.progress.files_total.load(),
-                              hb::format_bytes(bd).c_str(),
-                              hb::format_bytes(bt).c_str());
-                ImGui::ProgressBar(frac, ImVec2(ImGui::GetContentRegionAvail().x - 78.0f, 0), ptxt);
+                const double mbs = bps / (1024.0 * 1024.0);
+                const double eta = (bps > 1.0 && bt > bd) ? (static_cast<double>(bt - bd) / bps) : 0.0;
+                char ptxt[128];
+                if (is_paused) {
+                    std::snprintf(ptxt, sizeof(ptxt), "PAUSED  %s / %s",
+                                  hb::format_bytes(bd).c_str(), hb::format_bytes(bt).c_str());
+                } else if (bps > 1.0) {
+                    std::snprintf(ptxt, sizeof(ptxt), "%d/%d  %.1f MB/s  ETA %.0fs  (%s/%s)",
+                                  send_job.progress.files_done.load(),
+                                  send_job.progress.files_total.load(),
+                                  mbs, eta,
+                                  hb::format_bytes(bd).c_str(),
+                                  hb::format_bytes(bt).c_str());
+                } else {
+                    std::snprintf(ptxt, sizeof(ptxt), "File %d/%d  (%s / %s)",
+                                  send_job.progress.files_done.load(),
+                                  send_job.progress.files_total.load(),
+                                  hb::format_bytes(bd).c_str(),
+                                  hb::format_bytes(bt).c_str());
+                }
+                ImGui::ProgressBar(frac, ImVec2(ImGui::GetContentRegionAvail().x - 144.0f, 0), ptxt);
+                ImGui::SameLine();
+                if (ImGui::Button(is_paused ? "Resume" : "Pause", ImVec2(64.0f, 0))) {
+                    send_job.progress.paused.store(!is_paused);
+                }
                 ImGui::SameLine();
                 if (ImGui::Button("Cancel", ImVec2(-1.0f, 0))) send_job.progress.cancel.store(true);
             }
@@ -373,24 +591,28 @@ int main(int argc, char** argv) {
             const float tx_h = std::max(80.0f, ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() - 8.0f);
             ImGui::InputTextMultiline("##tx_text", tx_text, sizeof(tx_text), ImVec2(-1.0f, tx_h));
             if (ImGui::Button("Send Text")) {
-                const auto r = hb::drop::send_text(tx_host, static_cast<std::uint16_t>(tx_port), tx_pin, tx_text);
-                toast = r.ok ? "Text beamed & SHA-256 verified!" : ("Send failed: " + r.error);
+                const auto r = hb::drop::send_text(tx_host, static_cast<std::uint16_t>(tx_port), tx_pin, tx_text, encrypt_tx);
+                toast = r.ok ? (encrypt_tx ? "Text beamed (AES-256-GCM + SHA-256)!" : "Text beamed & SHA-256 verified!")
+                             : ("Send failed: " + r.error);
             }
             ImGui::SameLine();
             if (ImGui::Button("Send Clipboard")) {
                 if (const char* cb = ImGui::GetClipboardText(); cb && *cb) {
-                    const auto r = hb::drop::send_text(tx_host, static_cast<std::uint16_t>(tx_port), tx_pin, cb);
+                    const auto r = hb::drop::send_text(tx_host, static_cast<std::uint16_t>(tx_port), tx_pin, cb, encrypt_tx);
                     toast = r.ok ? "Clipboard sent & verified!" : ("Send failed: " + r.error);
                 } else {
                     toast = "Clipboard is empty.";
                 }
             }
+            ImGui::SameLine();
+            if (ImGui::Button("Keys")) open_shortcuts = true;
             ImGui::EndChild();
             ImGui::EndTable();
         }
 
         ImGui::Separator();
         ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, dark), "%s", toast.c_str());
+        hb::ui::draw_shortcuts_modal(open_shortcuts, "Drop", kShortcuts, sizeof(kShortcuts) / sizeof(kShortcuts[0]));
         ImGui::End();
 
         ImGui::Render();
@@ -404,6 +626,19 @@ int main(int argc, char** argv) {
             running = false;
         }
         if (screenshot_path.empty()) SDL_RenderPresent(renderer);
+    }
+
+    if (screenshot_path.empty()) {
+        int ww = 0, wh = 0;
+        SDL_GetWindowSize(window, &ww, &wh);
+        prefs.set_bool("dark_theme", dark);
+        prefs.set_int("conflict_policy", conflict_idx);
+        prefs.set_bool("encrypt_tx", encrypt_tx);
+        prefs.set_string("recent_peers", serialize_saved_peers(saved_peers));
+        prefs.set_int("listen_port", listen_port);
+        if (ww >= 860) prefs.set_int("win_w", ww);
+        if (wh >= 580) prefs.set_int("win_h", wh);
+        prefs.save(prefs_path);
     }
 
     discovery.stop();

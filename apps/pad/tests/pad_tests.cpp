@@ -36,7 +36,25 @@ int main() {
     const std::string untoggled = hb::pad::toggle_checklist_line(toggled, 2);
     CHECK(untoggled.find("- [ ] Took photos.") != std::string::npos);
 
-    CHECK(hb::pad::delete_text_file(note_path));
+    // #tag extraction & note rename
+    const auto tags = hb::pad::extract_tags("# Heading\nCheck #RFI and #punch-list and #rfi.");
+    CHECK(tags.size() == 2 && tags[0] == "#punch-list" && tags[1] == "#rfi");
+
+    // [[wiki link]] extraction & clean HTML export
+    const auto links = hb::pad::extract_wiki_links("See [[Sheet A1.01]] and [[RFI Log]] and [[Sheet A1.01]].");
+    CHECK(links.size() == 2 && links[0] == "Sheet A1.01" && links[1] == "RFI Log");
+
+    const auto html_out = tmp / "export.html";
+    CHECK(hb::pad::export_markdown_html("Field Note", "# Title\n- [ ] Check <script>\n", html_out));
+    const std::string html_body = hb::pad::load_text_file(html_out);
+    CHECK(html_body.find("<!doctype html>") != std::string::npos);
+    CHECK(html_body.find("&lt;script&gt;") != std::string::npos);
+    CHECK(html_body.find("<script>") == std::string::npos);
+
+    std::filesystem::path renamed;
+    CHECK(hb::pad::rename_text_file(note_path, "FieldNoteRenamed", renamed));
+    CHECK(std::filesystem::exists(renamed, ec));
+    CHECK(hb::pad::delete_text_file(renamed));
 
     std::filesystem::remove_all(tmp, ec);
     std::cout << "All hb_pad_tests passed.\n";

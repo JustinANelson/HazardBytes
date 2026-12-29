@@ -2,7 +2,16 @@
 
 #include "imgui.h"
 
+#include <cstddef>
+
+struct SDL_Window;
+
 namespace hb::ui {
+
+struct ShortcutEntry {
+    const char* keys;
+    const char* action;
+};
 
 struct ThemeFonts {
     ImFont* regular = nullptr;
@@ -17,7 +26,8 @@ inline constexpr ImVec4 kAccentToolbox = kHazardAmber;
 inline constexpr ImVec4 kAccentSweep   = kHazardAmber;
 inline constexpr ImVec4 kAccentPdf     = kHazardAmber;
 inline constexpr ImVec4 kAccentConvert = kHazardAmber;
-inline constexpr ImVec4 kAccentCalc    = kHazardAmber;
+inline constexpr ImVec4 kAccentCapture = kHazardAmber;
+inline constexpr ImVec4 kAccentView    = kHazardAmber;
 inline constexpr ImVec4 kAccentPad     = kHazardAmber;
 inline constexpr ImVec4 kAccentDrop    = kHazardAmber;
 
@@ -55,5 +65,14 @@ void draw_card_accent_bar(ImVec2 rect_min, ImVec2 rect_max, ImVec4 accent, float
 // Places the next item on the same line if it fits within the current content region,
 // otherwise wraps cleanly onto the next line to prevent right-edge clipping.
 void same_line_wrap(float next_item_w, float spacing = 6.0f);
+
+// Opens/renders a lightweight global keyboard shortcut sheet modal (triggered via F1).
+void draw_shortcuts_modal(bool& open_flag,
+                          const char* app_name,
+                          const ShortcutEntry* items,
+                          std::size_t count);
+
+// Tracks SDL display scale changes across monitors and updates ImGui font scale cleanly.
+void handle_dpi_scale_change(SDL_Window* window, float base_px = 15.0f);
 
 } // namespace hb::ui

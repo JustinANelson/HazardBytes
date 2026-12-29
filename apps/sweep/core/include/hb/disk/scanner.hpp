@@ -62,7 +62,8 @@ struct ScanProgress {
 
 ScanTree scan_sync(const std::string& root_path,
                    std::atomic<bool>* cancel_flag = nullptr,
-                   ScanProgress* progress = nullptr);
+                   ScanProgress* progress = nullptr,
+                   bool use_allocated_size = false);
 
 class Scanner {
 public:
@@ -72,7 +73,7 @@ public:
     Scanner(const Scanner&) = delete;
     Scanner& operator=(const Scanner&) = delete;
 
-    void start(const std::string& root_path);
+    void start(const std::string& root_path, bool use_allocated_size = false);
     void cancel();
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
     std::uint64_t generation() const noexcept { return generation_.load(std::memory_order_acquire); }

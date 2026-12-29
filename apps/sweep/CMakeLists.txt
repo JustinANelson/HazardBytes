@@ -24,6 +24,7 @@ add_executable(hb_sweep_cli
 )
 
 target_link_libraries(hb_sweep_cli PRIVATE hb_sweep_core hb_common)
+hb_apply_win32_resources(hb_sweep_cli "HazardBytes Sweep CLI" "Command-line disk analyzer, cleanup & startup auditor")
 
 if(WIN32)
     add_executable(hb_sweep WIN32
@@ -36,6 +37,7 @@ else()
 endif()
 
 target_link_libraries(hb_sweep PRIVATE hb_sweep_core hb_ui hb_common)
+hb_apply_win32_resources(hb_sweep "HazardBytes Sweep" "Fast disk analyzer, safe cleanup & startup auditor")
 
 add_executable(hb_sweep_tests
     tests/disk_core_tests.cpp

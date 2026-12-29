@@ -4,6 +4,7 @@
 #include "fpdf_annot.h"
 #include "fpdf_doc.h"
 #include "fpdf_edit.h"
+#include "fpdf_flatten.h"
 #include "fpdf_ppo.h"
 #include "fpdf_save.h"
 #include "fpdf_text.h"
@@ -55,6 +56,7 @@ const char* markup_kind_name(MarkupKind kind) {
         case MarkupKind::MeasureLine: return "Measure";
         case MarkupKind::AreaPolygon: return "Area";
         case MarkupKind::CountPin: return "Count";
+        case MarkupKind::Callout: return "Callout";
     }
     return "Markup";
 }
@@ -468,6 +470,40 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
             }
             break;
         }
+        case MarkupKind::Callout: {
+            // Leader arrow from tail (right, top) to target tip (left, bottom) + text label at tail
+            const float tx = m.rect.right, ty = m.rect.top;
+            const float px = m.rect.left, py = m.rect.bottom;
+            const float dx = px - tx, dy = py - ty;
+            const float len = std::hypot(dx, dy);
+            if (len > 1.0f) {
+                const float ux = dx / len, uy = dy / len;
+                const float head = std::max(8.0f, m.stroke_width * 4.2f), wing = head * 0.52f;
+                const float bx = px - ux * head, by = py - uy * head;
+                FPDF_PAGEOBJECT path = FPDFPageObj_CreateNewPath(tx, ty);
+                if (path != nullptr) {
+                    FPDFPath_LineTo(path, px, py);
+                    FPDFPath_MoveTo(path, bx - uy * wing, by + ux * wing);
+                    FPDFPath_LineTo(path, px, py);
+                    FPDFPath_LineTo(path, bx + uy * wing, by - ux * wing);
+                    FPDFPath_SetDrawMode(path, FPDF_FILLMODE_NONE, 1);
+                    FPDFPageObj_SetStrokeColor(path, r, g, b, a);
+                    FPDFPageObj_SetStrokeWidth(path, m.stroke_width);
+                    FPDFPage_InsertObject(page, path);
+                }
+            }
+            if (!m.text.empty()) {
+                FPDF_PAGEOBJECT txt = FPDFPageObj_NewTextObj(doc, "Helvetica", std::max(10.0f, m.font_size));
+                if (txt != nullptr) {
+                    auto wtxt = utf8_to_utf16(m.text);
+                    FPDFText_SetText(txt, wtxt.data());
+                    FPDFPageObj_SetFillColor(txt, r, g, b, a);
+                    FPDFPageObj_Transform(txt, 1.0, 0.0, 0.0, 1.0, tx + 4.0f, ty + 2.0f);
+                    FPDFPage_InsertObject(page, txt);
+                }
+            }
+            break;
+        }
     }
 }
 
@@ -813,7 +849,8 @@ bool PdfDocument::export_page_png(int page_index,
 
 bool PdfDocument::save_copy(const std::filesystem::path& out_path,
                             const std::vector<MarkupItem>& markups,
-                            std::string* error_out) const {
+                            std::string* error_out,
+                            bool flatten) const {
     if (doc_ == nullptr || file_bytes_.empty()) {
         if (error_out != nullptr) *error_out = "No document open.";
         return false;
@@ -845,6 +882,10 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
             apply_markup_to_page(save_doc, page, *m);
         }
         FPDFPage_GenerateContent(page);
+        if (flatten) {
+            FPDFPage_Flatten(page, FLAT_PRINT);
+            FPDFPage_GenerateContent(page);
+        }
         FPDF_ClosePage(page);
     }
 
@@ -1012,6 +1053,16 @@ std::vector<std::pair<float, float>> generate_revision_cloud_points(PdfRect rect
     add_edge(nr.right, nr.top, nr.left, nr.top, 0.0f, 1.0f);
     add_edge(nr.left, nr.top, nr.left, nr.bottom, -1.0f, 0.0f);
     return pts;
+}
+
+std::pair<float, float> snap_point_ortho(float x0, float y0, float x1, float y1) {
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+    const float dist = std::hypot(dx, dy);
+    if (dist < 0.001f) return {x1, y1};
+    constexpr float kStep = 3.14159265358979323846f / 4.0f; // 45 degrees
+    const float ang = std::round(std::atan2(dy, dx) / kStep) * kStep;
+    return {x0 + std::cos(ang) * dist, y0 + std::sin(ang) * dist};
 }
 
 std::pair<float, float> compute_polygon_area_perimeter_pts(const std::vector<std::pair<float, float>>& pts) {
@@ -1207,17 +1258,39 @@ static std::string pdf_csv_escape(std::string_view s) {
     return out;
 }
 
-bool export_markups_csv(const std::vector<MarkupItem>& markups, const std::filesystem::path& out_path) {
+bool export_markups_csv(const std::vector<MarkupItem>& markups,
+                        const std::filesystem::path& out_path,
+                        const std::vector<BookmarkItem>& bookmarks) {
     std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
     if (!out) return false;
-    out << "ID,Page,Type,TextOrMeasurement,Author\n";
+    auto sheet_for_page = [&](int page_idx) -> std::string {
+        for (const auto& bm : bookmarks) {
+            if (bm.page_index == page_idx && !bm.title.empty()) return bm.title;
+        }
+        return "Page " + std::to_string(page_idx + 1);
+    };
+
+    out << "ID,Page,Sheet,Type,TextOrMeasurement,Author\n";
+    int measure_count = 0, area_count = 0, count_pins = 0, callouts = 0, comments = 0;
     for (const auto& m : markups) {
+        if (m.kind == MarkupKind::MeasureLine) ++measure_count;
+        else if (m.kind == MarkupKind::AreaPolygon) ++area_count;
+        else if (m.kind == MarkupKind::CountPin) ++count_pins;
+        else if (m.kind == MarkupKind::Callout) ++callouts;
+        else if (m.kind == MarkupKind::CommentNote) ++comments;
         out << m.id << ','
             << (m.page_index + 1) << ','
+            << pdf_csv_escape(sheet_for_page(m.page_index)) << ','
             << pdf_csv_escape(markup_kind_name(m.kind)) << ','
             << pdf_csv_escape(m.text) << ','
             << pdf_csv_escape(m.author) << '\n';
     }
+    out << "\nSUMMARY,TotalMarkups," << markups.size() << ",,,\n";
+    out << "SUMMARY,Measurements," << measure_count << ",,,\n";
+    out << "SUMMARY,AreaTakeoffs," << area_count << ",,,\n";
+    out << "SUMMARY,CountPins," << count_pins << ",,,\n";
+    out << "SUMMARY,Callouts," << callouts << ",,,\n";
+    out << "SUMMARY,Comments," << comments << ",,,\n";
     out.flush();
     return static_cast<bool>(out);
 }

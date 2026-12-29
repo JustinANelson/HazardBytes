@@ -269,6 +269,46 @@ int main() {
             CHECK(dups[0].node_ids.size() == 2); // orig/link deduped + copy = 2, never 3
         }
         std::filesystem::remove_all(hl_dir, snap_ec);
+
+        // 12. Startup baseline save/diff + cleanup preview test
+        const auto st_base = std::filesystem::temp_directory_path() / "hb_startup_base.hbstart";
+        std::vector<hb::disk::StartupEntry> s_old = {
+            {"AppA", "C:\\A.exe", "C:\\A.exe", "", hb::disk::StartupSource::HkcuRun, true},
+        };
+        std::vector<hb::disk::StartupEntry> s_new = {
+            {"AppA", "C:\\A.exe", "C:\\A.exe", "", hb::disk::StartupSource::HkcuRun, false},
+            {"AppB", "C:\\B.exe", "C:\\B.exe", "", hb::disk::StartupSource::HkcuRun, true},
+        };
+        CHECK(hb::disk::save_startup_baseline(s_old, st_base));
+        const auto sdiff = hb::disk::diff_startup_baseline(s_new, st_base);
+        CHECK(sdiff.size() == 2);
+        std::filesystem::remove(st_base, snap_ec);
+
+        const auto pv_dir = std::filesystem::temp_directory_path() / "hb_cleanup_pv";
+        std::filesystem::remove_all(pv_dir, snap_ec);
+        std::filesystem::create_directories(pv_dir, snap_ec);
+        { std::ofstream out(pv_dir / "small.tmp"); out << "123"; }
+        { std::ofstream out(pv_dir / "big.tmp"); out << std::string(2048, 'X'); }
+        hb::disk::CleanupTarget pv_target{};
+        pv_target.paths = {pv_dir};
+        const auto pv = hb::disk::preview_cleanup_target(pv_target, 10);
+        CHECK(pv.size() == 2 && pv[0].bytes == 2048);
+        std::filesystem::remove_all(pv_dir, snap_ec);
+
+        // 13. Empty folders & dev build-artifact finder
+        const auto art_dir = std::filesystem::temp_directory_path() / "hb_artifacts_test";
+        std::filesystem::remove_all(art_dir, snap_ec);
+        std::filesystem::create_directories(art_dir / "empty_sub", snap_ec);
+        std::filesystem::create_directories(art_dir / "proj" / "node_modules", snap_ec);
+        { std::ofstream out(art_dir / "proj" / "node_modules" / "pkg.js", std::ios::binary); out << std::string(1024, 'J'); }
+        const auto arts = hb::disk::find_empty_and_dev_artifacts(art_dir, 50);
+        bool found_nm = false, found_empty = false;
+        for (const auto& a : arts) {
+            if (a.kind == "node_modules" && a.bytes == 1024) found_nm = true;
+            if (a.kind == "Empty Folder") found_empty = true;
+        }
+        CHECK(found_nm && found_empty);
+        std::filesystem::remove_all(art_dir, snap_ec);
 #endif
     }
 

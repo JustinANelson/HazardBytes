@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -574,6 +575,104 @@ bool set_startup_entry_enabled(const StartupEntry& entry, bool enable, std::stri
     if (error_out != nullptr) *error_out = "Startup toggling is Windows-only.";
     return false;
 #endif
+}
+
+static std::string startup_tsv_clean(std::string_view s) {
+    std::string out(s);
+    for (char& ch : out) {
+        if (ch == '\t' || ch == '\r' || ch == '\n') ch = ' ';
+    }
+    return out;
+}
+
+static std::string startup_csv_escape(std::string_view s) {
+    bool q = false;
+    for (char ch : s) if (ch == ',' || ch == '"' || ch == '\n' || ch == '\r') { q = true; break; }
+    if (!q) return std::string(s);
+    std::string out = "\"";
+    for (char ch : s) {
+        if (ch == '"') out.push_back('"');
+        out.push_back(ch);
+    }
+    out.push_back('"');
+    return out;
+}
+
+bool save_startup_baseline(const std::vector<StartupEntry>& entries, const std::filesystem::path& out_path) {
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    for (const auto& e : entries) {
+        out << startup_tsv_clean(startup_source_name(e.source)) << '\t'
+            << startup_tsv_clean(e.name) << '\t'
+            << (e.enabled ? "1" : "0") << '\t'
+            << startup_tsv_clean(e.command) << '\n';
+    }
+    out.flush();
+    return static_cast<bool>(out);
+}
+
+std::vector<StartupDiffItem> diff_startup_baseline(const std::vector<StartupEntry>& current,
+                                                   const std::filesystem::path& baseline_path) {
+    std::vector<StartupDiffItem> out;
+    std::ifstream in(baseline_path, std::ios::binary);
+    if (!in) return out;
+
+    struct OldRow { std::string src; std::string name; std::string en; std::string cmd; };
+    std::unordered_map<std::string, OldRow> old_map;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        const std::size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        const std::size_t t3 = line.find('\t', t2 + 1);
+        if (t3 == std::string::npos) continue;
+        OldRow row{line.substr(0, t1), line.substr(t1 + 1, t2 - t1 - 1),
+                   line.substr(t2 + 1, t3 - t2 - 1), line.substr(t3 + 1)};
+        const std::string key = to_lower_ascii(row.src + "|" + row.name);
+        old_map[key] = std::move(row);
+    }
+
+    std::set<std::string> seen_keys;
+    for (const auto& e : current) {
+        const std::string src = startup_source_name(e.source);
+        const std::string key = to_lower_ascii(src + "|" + e.name);
+        seen_keys.insert(key);
+        const auto it = old_map.find(key);
+        if (it == old_map.end()) {
+            out.push_back(StartupDiffItem{"ADDED", e.name, src, e.command});
+        } else {
+            const std::string en = e.enabled ? "1" : "0";
+            if (it->second.en != en || to_lower_ascii(it->second.cmd) != to_lower_ascii(e.command)) {
+                out.push_back(StartupDiffItem{"CHANGED", e.name, src,
+                                              (it->second.en != en ? (e.enabled ? "Enabled (was OFF)" : "Disabled (was ON)")
+                                                                   : ("Command changed: " + e.command))});
+            }
+        }
+    }
+    for (const auto& [k, r] : old_map) {
+        if (!seen_keys.count(k)) {
+            out.push_back(StartupDiffItem{"REMOVED", r.name, r.src, r.cmd});
+        }
+    }
+    return out;
+}
+
+bool export_startup_csv(const std::vector<StartupEntry>& entries, const std::filesystem::path& out_path) {
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out << "Enabled,Name,Source,Signature,Signer,Command\n";
+    for (const auto& e : entries) {
+        out << (e.enabled ? "Yes" : "No") << ','
+            << startup_csv_escape(e.name) << ','
+            << startup_csv_escape(startup_source_name(e.source)) << ','
+            << startup_csv_escape(signature_status_name(e.signature.status)) << ','
+            << startup_csv_escape(e.signature.signer) << ','
+            << startup_csv_escape(e.command) << '\n';
+    }
+    out.flush();
+    return static_cast<bool>(out);
 }
 
 } // namespace hb::disk

@@ -124,7 +124,7 @@ struct DirScanResult {
     bool access_denied = false;
 };
 
-DirScanResult scan_single_dir_win32(const std::wstring& dir_path) {
+DirScanResult scan_single_dir_win32(const std::wstring& dir_path, bool use_allocated_size) {
     DirScanResult res{};
     WIN32_FIND_DATAW ffd{};
     const std::wstring pattern = make_extended_pattern(dir_path);
@@ -177,8 +177,23 @@ DirScanResult scan_single_dir_win32(const std::wstring& dir_path) {
                 rec.size = 0; // Do not inflate local disk usage with cloud-only placeholders.
             } else {
                 ULARGE_INTEGER sz{};
-                sz.LowPart = ffd.nFileSizeLow;
-                sz.HighPart = ffd.nFileSizeHigh;
+                if (use_allocated_size) {
+                    std::wstring fp = dir_path;
+                    if (!fp.empty() && fp.back() != L'\\') fp.push_back(L'\\');
+                    fp += name;
+                    DWORD hi = 0;
+                    const DWORD lo = GetCompressedFileSizeW(fp.c_str(), &hi);
+                    if (lo != INVALID_FILE_SIZE || GetLastError() == NO_ERROR) {
+                        sz.LowPart = lo;
+                        sz.HighPart = hi;
+                    } else {
+                        sz.LowPart = ffd.nFileSizeLow;
+                        sz.HighPart = ffd.nFileSizeHigh;
+                    }
+                } else {
+                    sz.LowPart = ffd.nFileSizeLow;
+                    sz.HighPart = ffd.nFileSizeHigh;
+                }
                 rec.size = sz.QuadPart;
                 res.bytes += rec.size;
             }
@@ -247,12 +262,13 @@ std::vector<DriveInfo> list_drives() {
 
 ScanTree scan_sync(const std::string& root_path,
                    std::atomic<bool>* cancel_flag,
-                   ScanProgress* progress) {
+                   ScanProgress* progress,
+                   bool use_allocated_size) {
     const auto t0 = std::chrono::steady_clock::now();
     ScanTree tree;
 
     // Try fast read-only NTFS MFT scan first when elevated on a local NTFS volume root.
-    if (try_scan_ntfs_mft(root_path, tree, cancel_flag, progress)) {
+    if (!use_allocated_size && try_scan_ntfs_mft(root_path, tree, cancel_flag, progress)) {
         const auto t1 = std::chrono::steady_clock::now();
         tree.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
         if (progress != nullptr) {
@@ -323,7 +339,7 @@ ScanTree scan_sync(const std::string& root_path,
                 progress->set_current_path(wide_to_utf8(item.path.c_str()));
             }
 
-            DirScanResult res = scan_single_dir_win32(item.path);
+            DirScanResult res = scan_single_dir_win32(item.path, use_allocated_size);
             local_subdirs.clear();
 
             {
@@ -459,7 +475,7 @@ Scanner::~Scanner() {
     }
 }
 
-void Scanner::start(const std::string& root_path) {
+void Scanner::start(const std::string& root_path, bool use_allocated_size) {
     cancel();
     if (worker_.joinable()) {
         worker_.join();
@@ -470,8 +486,8 @@ void Scanner::start(const std::string& root_path) {
     start_time_ns_.store(now_ns(), std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
 
-    worker_ = std::thread([this, root_path]() {
-        ScanTree scanned = scan_sync(root_path, &cancel_flag_, &progress_);
+    worker_ = std::thread([this, root_path, use_allocated_size]() {
+        ScanTree scanned = scan_sync(root_path, &cancel_flag_, &progress_, use_allocated_size);
         {
             std::lock_guard<std::mutex> lock(result_mutex_);
             result_ = std::make_shared<ScanTree>(std::move(scanned));

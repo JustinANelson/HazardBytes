@@ -30,5 +30,13 @@ std::vector<SearchHit> search_all_notes(const std::vector<NoteMeta>& notes,
                                         std::string_view query,
                                         std::size_t max_hits = 64);
 std::string toggle_checklist_line(std::string_view content, std::size_t line_index);
+std::vector<std::string> extract_tags(std::string_view content);
+std::vector<std::string> extract_wiki_links(std::string_view content);
+bool export_markdown_html(std::string_view title,
+                          std::string_view markdown,
+                          const std::filesystem::path& out_path);
+bool rename_text_file(const std::filesystem::path& old_path,
+                      const std::string& new_stem,
+                      std::filesystem::path& out_new_path);
 
 } // namespace hb::pad

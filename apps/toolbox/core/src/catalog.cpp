@@ -1,4 +1,5 @@
 #include "hb/toolbox/catalog.hpp"
+#include "hb/hash.hpp"
 #include "hb/portable.hpp"
 #include "hb/version.hpp"
 
@@ -81,18 +82,6 @@ std::vector<AppCatalogEntry> default_catalog() {
             false,
         },
         AppCatalogEntry{
-            "calc",
-            "HazardBytes Calc",
-            hb::kVersion,
-            "Construction feet-inch-fraction calculator, tape history, concrete yards/bags, stair rise/run, roof pitch & unit converter.",
-            "hb_calc.exe",
-            {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_calc.exe",
-            "",
-            0,
-            false,
-        },
-        AppCatalogEntry{
             "pad",
             "HazardBytes Pad",
             hb::kVersion,
@@ -112,6 +101,30 @@ std::vector<AppCatalogEntry> default_catalog() {
             "hb_drop.exe",
             {},
             "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_drop.exe",
+            "",
+            0,
+            false,
+        },
+        AppCatalogEntry{
+            "capture",
+            "HazardBytes Capture",
+            hb::kVersion,
+            "Fast offline screenshot snip, annotate & redact tool: arrows, boxes, highlights, step pins, text, pixelate & blur.",
+            "hb_capture.exe",
+            {},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_capture.exe",
+            "",
+            0,
+            false,
+        },
+        AppCatalogEntry{
+            "view",
+            "HazardBytes View",
+            hb::kVersion,
+            "Instant native C++ image viewer with async folder indexing, prev/next prefetch, side-by-side Compare & EXIF info.",
+            "hb_view.exe",
+            {},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_view.exe",
             "",
             0,
             false,
@@ -284,6 +297,126 @@ UsbKitResult export_offline_usb_kit(const std::vector<AppCatalogEntry>& catalog,
     res.ok = res.files_copied > 1;
     if (!res.ok) res.error = "No ready suite executables found to export.";
     return res;
+}
+
+VerifyState verify_local_manifest(const std::filesystem::path& exe_path,
+                                  const std::unordered_map<std::string, std::string>& sums) {
+    if (exe_path.empty() || !file_exists(exe_path) || sums.empty()) {
+        return VerifyState::Unchecked;
+    }
+    const std::string fname = exe_path.filename().string();
+    const auto it = sums.find(fname);
+    if (it == sums.end() || it->second.empty()) {
+        return VerifyState::Unchecked;
+    }
+    const std::string actual = hb::sha256_file_hex(exe_path);
+    if (actual.empty()) return VerifyState::Unchecked;
+    auto lower = [](std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    };
+    return (lower(actual) == lower(it->second)) ? VerifyState::Verified : VerifyState::Mismatch;
+}
+
+std::string read_exe_product_version(const std::filesystem::path& exe_path) {
+#ifdef _WIN32
+    if (exe_path.empty() || !file_exists(exe_path)) return {};
+    const std::wstring wpath = exe_path.wstring();
+    DWORD handle = 0;
+    const DWORD ver_sz = GetFileVersionInfoSizeW(wpath.c_str(), &handle);
+    if (ver_sz == 0) return {};
+    std::vector<std::uint8_t> buf(ver_sz);
+    if (!GetFileVersionInfoW(wpath.c_str(), handle, ver_sz, buf.data())) return {};
+
+    struct LangCodePage { WORD lang; WORD cp; };
+    LangCodePage* trans = nullptr;
+    UINT trans_len = 0;
+    wchar_t subblock[128]{};
+    if (VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation",
+                       reinterpret_cast<LPVOID*>(&trans), &trans_len) &&
+        trans_len >= sizeof(LangCodePage)) {
+        std::swprintf(subblock, std::size(subblock),
+                      L"\\StringFileInfo\\%04x%04x\\ProductVersion",
+                      trans[0].lang, trans[0].cp);
+    } else {
+        std::swprintf(subblock, std::size(subblock),
+                      L"\\StringFileInfo\\040904B0\\ProductVersion");
+    }
+
+    wchar_t* val = nullptr;
+    UINT val_len = 0;
+    if (!VerQueryValueW(buf.data(), subblock, reinterpret_cast<LPVOID*>(&val), &val_len) ||
+        val == nullptr || val_len == 0) {
+        return {};
+    }
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, val, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return {};
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, val, -1, out.data(), needed, nullptr, nullptr);
+    if (!out.empty() && out.back() == '\0') out.pop_back();
+    return out;
+#else
+    (void)exe_path;
+    return {};
+#endif
+}
+
+void cleanup_stale_old_binary(const std::filesystem::path& current_exe) {
+    if (current_exe.empty()) return;
+    std::filesystem::path old_path = current_exe;
+    old_path += ".old";
+    std::error_code ec;
+    if (std::filesystem::exists(old_path, ec)) {
+        std::filesystem::remove(old_path, ec);
+    }
+}
+
+bool self_update_executable(const std::filesystem::path& current_exe,
+                            const std::string& download_url,
+                            std::string_view expected_sha256,
+                            std::string* error_out) {
+#ifdef _WIN32
+    if (current_exe.empty() || download_url.empty()) {
+        if (error_out) *error_out = "Missing executable path or download URL.";
+        return false;
+    }
+    const bool is_http = (download_url.rfind("http://", 0) == 0 || download_url.rfind("https://", 0) == 0);
+    if (is_http && expected_sha256.empty()) {
+        if (error_out) *error_out = "Refused unverified self-update (missing SHA-256).";
+        return false;
+    }
+
+    std::filesystem::path staged = current_exe;
+    staged += ".new";
+    const auto dl = download_file_verified(download_url, staged, expected_sha256);
+    if (!dl.ok) {
+        if (error_out) *error_out = dl.error;
+        return false;
+    }
+
+    std::filesystem::path backup = current_exe;
+    backup += ".old";
+    std::error_code ec;
+    std::filesystem::remove(backup, ec);
+    if (!MoveFileExW(current_exe.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::filesystem::remove(staged, ec);
+        if (error_out) *error_out = "Could not move running executable aside.";
+        return false;
+    }
+    if (!MoveFileExW(staged.c_str(), current_exe.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        MoveFileExW(backup.c_str(), current_exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+        std::filesystem::remove(staged, ec);
+        if (error_out) *error_out = "Could not finalize new executable; rolled back.";
+        return false;
+    }
+    return true;
+#else
+    (void)current_exe; (void)download_url; (void)expected_sha256;
+    if (error_out) *error_out = "Self-update is Windows-only.";
+    return false;
+#endif
 }
 
 bool launch_process(const std::filesystem::path& exe_path,

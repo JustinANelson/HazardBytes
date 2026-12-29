@@ -131,6 +131,30 @@ int main() {
         CHECK(std::filesystem::exists(kit_dir / "source.bin", ec));
         CHECK(std::filesystem::exists(kit_dir / "pdfium.dll", ec));
 
+        // 9. cleanup_stale_old_binary removes leftover .old file cleanly
+        const auto fake_old = tmp / "hb_toolbox.exe.old";
+        {
+            std::ofstream out(fake_old, std::ios::binary);
+            out << "old";
+        }
+        hb::toolbox::cleanup_stale_old_binary(fake_tb);
+        CHECK(!std::filesystem::exists(fake_old, ec));
+
+        // 10. read_exe_product_version returns empty cleanly on non-PE files
+        CHECK(hb::toolbox::read_exe_product_version(src).empty());
+
+        // 11. default_catalog has 7 apps (Sweep, PDF, Convert, Pad, Drop, Capture, View)
+        CHECK(hb::toolbox::default_catalog().size() == 7);
+
+        // 12. verify_local_manifest checks match, mismatch, and missing entries
+        std::unordered_map<std::string, std::string> sums;
+        CHECK(hb::toolbox::verify_local_manifest(src, sums) == hb::toolbox::VerifyState::Unchecked);
+        sums["source.bin"] = abc_sha;
+        CHECK(hb::toolbox::verify_local_manifest(src, sums) == hb::toolbox::VerifyState::Verified);
+        sums["source.bin"] = "0000000000000000000000000000000000000000000000000000000000000000";
+        CHECK(hb::toolbox::verify_local_manifest(src, sums) == hb::toolbox::VerifyState::Mismatch);
+        CHECK(hb::toolbox::verify_local_manifest(tmp / "nonexistent.exe", sums) == hb::toolbox::VerifyState::Unchecked);
+
         std::filesystem::remove_all(tmp, ec);
     }
 

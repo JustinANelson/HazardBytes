@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,5 +42,17 @@ bool is_suspicious_startup_path(std::string_view exe_path);
 std::vector<StartupEntry> enumerate_startup_entries(bool include_microsoft_tasks = false);
 void verify_startup_signatures(std::vector<StartupEntry>& entries, std::atomic<bool>* cancel_flag = nullptr);
 bool set_startup_entry_enabled(const StartupEntry& entry, bool enable, std::string* error_out = nullptr);
+
+struct StartupDiffItem {
+    std::string status; // "ADDED", "REMOVED", "CHANGED"
+    std::string name;
+    std::string source;
+    std::string detail;
+};
+
+bool save_startup_baseline(const std::vector<StartupEntry>& entries, const std::filesystem::path& out_path);
+std::vector<StartupDiffItem> diff_startup_baseline(const std::vector<StartupEntry>& current,
+                                                   const std::filesystem::path& baseline_path);
+bool export_startup_csv(const std::vector<StartupEntry>& entries, const std::filesystem::path& out_path);
 
 } // namespace hb::disk

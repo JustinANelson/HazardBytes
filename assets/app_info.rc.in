@@ -1,0 +1,32 @@
+#include <windows.h>
+
+IDI_ICON1 ICON "@HB_ICON_PATH@"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,5
+PRODUCTVERSION 0,1,0,5
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x2L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "HazardBytes"
+            VALUE "FileDescription", "@HB_RC_DESC@"
+            VALUE "FileVersion", "@HB_VERSION_STRING@"
+            VALUE "InternalName", "@HB_RC_INTERNAL@"
+            VALUE "LegalCopyright", "MIT License - HazardBytes"
+            VALUE "OriginalFilename", "@HB_RC_INTERNAL@.exe"
+            VALUE "ProductName", "@HB_RC_PRODUCT@"
+            VALUE "ProductVersion", "@HB_VERSION_STRING@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

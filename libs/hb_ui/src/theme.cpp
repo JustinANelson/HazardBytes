@@ -1,6 +1,9 @@
 #include "hb/ui/theme.hpp"
 
+#include <SDL3/SDL.h>
+
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 
 namespace hb::ui {
@@ -414,6 +417,51 @@ void same_line_wrap(float next_item_w, float spacing) {
     const float max_x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
     if (last_x + spacing + next_item_w <= max_x) {
         ImGui::SameLine(0.0f, spacing);
+    }
+}
+
+void draw_shortcuts_modal(bool& open_flag,
+                          const char* app_name,
+                          const ShortcutEntry* items,
+                          std::size_t count) {
+    if (open_flag) {
+        ImGui::OpenPopup("HBShortcutsModal");
+        open_flag = false;
+    }
+    if (ImGui::BeginPopupModal("HBShortcutsModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (g_fonts.bold) ImGui::PushFont(g_fonts.bold);
+        ImGui::Text("%s - Keyboard Shortcuts", app_name ? app_name : "HazardBytes");
+        if (g_fonts.bold) ImGui::PopFont();
+        ImGui::Separator();
+        if (items && count > 0 && ImGui::BeginTable("HBShortcutsTbl", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 135.0f);
+            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 320.0f);
+            for (std::size_t i = 0; i < count; ++i) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                if (g_fonts.mono) ImGui::PushFont(g_fonts.mono);
+                ImGui::TextColored(kHazardAmber, "%s", items[i].keys);
+                if (g_fonts.mono) ImGui::PopFont();
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextUnformatted(items[i].action);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Close (Esc)", ImVec2(120.0f, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void handle_dpi_scale_change(SDL_Window* window, float /*base_px*/) {
+    if (!window) return;
+    static float s_last_scale = 1.0f;
+    const float scale = std::clamp(SDL_GetWindowDisplayScale(window), 0.75f, 3.0f);
+    if (std::fabs(scale - s_last_scale) > 0.02f) {
+        s_last_scale = scale;
+        ImGui::GetIO().FontGlobalScale = scale;
     }
 }
 

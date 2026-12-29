@@ -6,8 +6,11 @@
 #include "stb_image_write.h" // implementation lives in hb_common/src/image_io.cpp
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <vector>
 
@@ -181,6 +184,343 @@ std::vector<std::uint8_t> apply_exif_orientation_rgba(const std::uint8_t* src,
     return dst;
 }
 
+std::string format_output_stem(std::string_view tmpl, std::string_view src_stem, int w, int h, int seq) {
+    std::string out = tmpl.empty() ? std::string("{name}_hb") : std::string(tmpl);
+    auto replace_all = [&](std::string_view key, const std::string& val) {
+        std::size_t pos = 0;
+        while ((pos = out.find(key, pos)) != std::string::npos) {
+            out.replace(pos, key.size(), val);
+            pos += val.size();
+        }
+    };
+    const std::time_t now = std::time(nullptr);
+    std::tm tm_b{};
+#ifdef _WIN32
+    localtime_s(&tm_b, &now);
+#else
+    localtime_r(&now, &tm_b);
+#endif
+    char date_buf[16];
+    std::snprintf(date_buf, sizeof(date_buf), "%04d-%02d-%02d", tm_b.tm_year + 1900, tm_b.tm_mon + 1, tm_b.tm_mday);
+    char seq_buf[16];
+    std::snprintf(seq_buf, sizeof(seq_buf), "%03d", seq);
+    replace_all("{name}", std::string(src_stem));
+    replace_all("{w}", std::to_string(w));
+    replace_all("{h}", std::to_string(h));
+    replace_all("{seq}", seq_buf);
+    replace_all("{date}", date_buf);
+    return out;
+}
+
+std::string format_output_stem_ex(const ConvertOptions& opts, std::string_view src_stem, int w, int h, int seq) {
+    std::string stem(src_stem);
+    if (!opts.rename_find.empty()) {
+        std::size_t pos = 0;
+        while ((pos = stem.find(opts.rename_find, pos)) != std::string::npos) {
+            stem.replace(pos, opts.rename_find.size(), opts.rename_replace);
+            pos += opts.rename_replace.size();
+        }
+    }
+    return format_output_stem(opts.name_template, stem, w, h, seq);
+}
+
+void compute_target_dimensions(int sw, int sh, const ConvertOptions& opts, int& ow, int& oh) {
+    ow = std::max(1, sw);
+    oh = std::max(1, sh);
+    if (sw <= 0 || sh <= 0) return;
+
+    switch (opts.resize_mode) {
+        case ResizeMode::LongestEdge: {
+            if (opts.max_dimension > 0) {
+                const int long_edge = std::max(sw, sh);
+                if (!opts.no_upscale || long_edge > opts.max_dimension) {
+                    const float sc = static_cast<float>(opts.max_dimension) / static_cast<float>(long_edge);
+                    ow = std::max(1, static_cast<int>(std::round(sw * sc)));
+                    oh = std::max(1, static_cast<int>(std::round(sh * sc)));
+                }
+            }
+            break;
+        }
+        case ResizeMode::Percentage: {
+            const int pct = std::clamp(opts.scale_percent, 1, 500);
+            if (pct != 100) {
+                ow = std::max(1, static_cast<int>(std::round(sw * (pct / 100.0f))));
+                oh = std::max(1, static_cast<int>(std::round(sh * (pct / 100.0f))));
+            }
+            break;
+        }
+        case ResizeMode::FitBox: {
+            const int bw = std::max(1, opts.box_width);
+            const int bh = std::max(1, opts.box_height);
+            float sc = std::min(static_cast<float>(bw) / static_cast<float>(sw),
+                                static_cast<float>(bh) / static_cast<float>(sh));
+            if (opts.no_upscale && sc > 1.0f) sc = 1.0f;
+            ow = std::max(1, static_cast<int>(std::round(sw * sc)));
+            oh = std::max(1, static_cast<int>(std::round(sh * sc)));
+            break;
+        }
+        case ResizeMode::ExactStretch: {
+            const int bw = std::max(1, opts.box_width);
+            const int bh = std::max(1, opts.box_height);
+            if (!opts.no_upscale || bw < sw || bh < sh) {
+                ow = opts.no_upscale ? std::min(sw, bw) : bw;
+                oh = opts.no_upscale ? std::min(sh, bh) : bh;
+            }
+            break;
+        }
+    }
+}
+
+void apply_pixel_adjustments_rgba(std::vector<std::uint8_t>& rgba, int& w, int& h, const ConvertOptions& opts) {
+    if (rgba.empty() || w <= 0 || h <= 0) return;
+
+    // 1. Rotate (reuses EXIF orientation helper: 6=90 CW, 8=90 CCW, 3=180)
+    if (opts.rotate != RotateMode::None) {
+        const int orient = (opts.rotate == RotateMode::Cw90) ? 6
+                         : (opts.rotate == RotateMode::Ccw90) ? 8
+                         : 3;
+        int nw = w, nh = h;
+        auto rotated = apply_exif_orientation_rgba(rgba.data(), w, h, orient, nw, nh);
+        if (!rotated.empty()) {
+            rgba = std::move(rotated);
+            w = nw;
+            h = nh;
+        }
+    }
+
+    // 2. Flip H / V
+    if (opts.flip_h || opts.flip_v) {
+        std::vector<std::uint8_t> flipped(rgba.size());
+        for (int y = 0; y < h; ++y) {
+            const int dy = opts.flip_v ? (h - 1 - y) : y;
+            for (int x = 0; x < w; ++x) {
+                const int dx = opts.flip_h ? (w - 1 - x) : x;
+                std::memcpy(flipped.data() + (static_cast<std::size_t>(dy) * w + dx) * 4u,
+                            rgba.data() + (static_cast<std::size_t>(y) * w + x) * 4u, 4u);
+            }
+        }
+        rgba = std::move(flipped);
+    }
+
+    // 3. Grayscale + Brightness/Contrast
+    const int br = std::clamp(opts.brightness, -50, 50);
+    const int ct = std::clamp(opts.contrast, -50, 50);
+    if (opts.grayscale || br != 0 || ct != 0) {
+        const float br_off = static_cast<float>(br) * 2.55f;
+        const float c_val = static_cast<float>(ct) * 2.55f;
+        const float c_factor = (259.0f * (c_val + 255.0f)) / (255.0f * (259.0f - c_val));
+        const std::size_t px_count = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        for (std::size_t i = 0; i < px_count; ++i) {
+            std::uint8_t* p = rgba.data() + i * 4u;
+            float r = p[0], g = p[1], b = p[2];
+            if (opts.grayscale) {
+                const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                r = g = b = luma;
+            }
+            if (br != 0 || ct != 0) {
+                r = c_factor * (r + br_off - 128.0f) + 128.0f;
+                g = c_factor * (g + br_off - 128.0f) + 128.0f;
+                b = c_factor * (b + br_off - 128.0f) + 128.0f;
+            }
+            p[0] = static_cast<std::uint8_t>(std::clamp(r + 0.5f, 0.0f, 255.0f));
+            p[1] = static_cast<std::uint8_t>(std::clamp(g + 0.5f, 0.0f, 255.0f));
+            p[2] = static_cast<std::uint8_t>(std::clamp(b + 0.5f, 0.0f, 255.0f));
+        }
+    }
+}
+
+std::filesystem::path resolve_output_path(const std::filesystem::path& src,
+                                          const std::filesystem::path& out_dir,
+                                          const ConvertOptions& opts,
+                                          const std::string& out_stem,
+                                          const std::string& ext,
+                                          bool& out_skip) {
+    out_skip = false;
+    std::filesystem::path target_dir = out_dir.empty() ? src.parent_path() : out_dir;
+    if (!out_dir.empty() && opts.preserve_subfolders && !opts.base_input_root.empty()) {
+        std::error_code ec;
+        const auto rel = std::filesystem::relative(src.parent_path(), opts.base_input_root, ec);
+        if (!ec && !rel.empty() && rel != "." && rel.string().rfind("..", 0) != 0) {
+            target_dir = out_dir / rel;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(target_dir, ec);
+
+    std::filesystem::path dst = target_dir / (out_stem + ext);
+    if (std::filesystem::exists(dst, ec) && !ec) {
+        if (opts.conflict_action == ConflictAction::Skip) {
+            out_skip = true;
+            return dst;
+        }
+        if (opts.conflict_action == ConflictAction::AutoRename) {
+            for (int n = 1; n < 10000; ++n) {
+                const auto cand = target_dir / (out_stem + " (" + std::to_string(n) + ")" + ext);
+                if (!std::filesystem::exists(cand, ec)) {
+                    dst = cand;
+                    break;
+                }
+            }
+        }
+    }
+    return dst;
+}
+
+static bool is_supported_ext(const std::filesystem::path& p) {
+    std::string ext = p.extension().string();
+    for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp";
+}
+
+std::vector<std::filesystem::path> expand_image_paths(const std::vector<std::filesystem::path>& inputs) {
+    std::vector<std::filesystem::path> out;
+    std::error_code ec;
+    for (const auto& p : inputs) {
+        if (std::filesystem::is_regular_file(p, ec) && !ec) {
+            if (is_supported_ext(p)) out.push_back(p);
+        } else if (std::filesystem::is_directory(p, ec) && !ec) {
+            for (auto it = std::filesystem::recursive_directory_iterator(
+                     p, std::filesystem::directory_options::skip_permission_denied, ec);
+                 it != std::filesystem::recursive_directory_iterator(); ++it) {
+                if (ec) { ec.clear(); continue; }
+                if (it->is_regular_file(ec) && !ec && is_supported_ext(it->path())) {
+                    out.push_back(it->path());
+                }
+            }
+        }
+        ec.clear();
+    }
+    return out;
+}
+
+// Compact uppercase 5x7 pixel font for zero-dependency field stamp watermarks.
+static std::uint8_t glyph_row(char c, int r) {
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    switch (c) {
+        case '0': { static constexpr std::uint8_t g[7]={0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}; return g[r]; }
+        case '1': { static constexpr std::uint8_t g[7]={0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}; return g[r]; }
+        case '2': { static constexpr std::uint8_t g[7]={0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}; return g[r]; }
+        case '3': { static constexpr std::uint8_t g[7]={0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E}; return g[r]; }
+        case '4': { static constexpr std::uint8_t g[7]={0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}; return g[r]; }
+        case '5': { static constexpr std::uint8_t g[7]={0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}; return g[r]; }
+        case '6': { static constexpr std::uint8_t g[7]={0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}; return g[r]; }
+        case '7': { static constexpr std::uint8_t g[7]={0x1F,0x01,0x02,0x04,0x08,0x08,0x08}; return g[r]; }
+        case '8': { static constexpr std::uint8_t g[7]={0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}; return g[r]; }
+        case '9': { static constexpr std::uint8_t g[7]={0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}; return g[r]; }
+        case '-': { static constexpr std::uint8_t g[7]={0x00,0x00,0x00,0x1F,0x00,0x00,0x00}; return g[r]; }
+        case '_': { static constexpr std::uint8_t g[7]={0x00,0x00,0x00,0x00,0x00,0x00,0x1F}; return g[r]; }
+        case '.': { static constexpr std::uint8_t g[7]={0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}; return g[r]; }
+        case ':': { static constexpr std::uint8_t g[7]={0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}; return g[r]; }
+        case '/': { static constexpr std::uint8_t g[7]={0x01,0x02,0x02,0x04,0x08,0x08,0x10}; return g[r]; }
+        case 'A': { static constexpr std::uint8_t g[7]={0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}; return g[r]; }
+        case 'B': { static constexpr std::uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}; return g[r]; }
+        case 'C': { static constexpr std::uint8_t g[7]={0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}; return g[r]; }
+        case 'D': { static constexpr std::uint8_t g[7]={0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}; return g[r]; }
+        case 'E': { static constexpr std::uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}; return g[r]; }
+        case 'F': { static constexpr std::uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}; return g[r]; }
+        case 'G': { static constexpr std::uint8_t g[7]={0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}; return g[r]; }
+        case 'H': { static constexpr std::uint8_t g[7]={0x11,0x11,0x11,0x1F,0x11,0x11,0x11}; return g[r]; }
+        case 'I': { static constexpr std::uint8_t g[7]={0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}; return g[r]; }
+        case 'J': { static constexpr std::uint8_t g[7]={0x07,0x02,0x02,0x02,0x12,0x12,0x0C}; return g[r]; }
+        case 'K': { static constexpr std::uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11}; return g[r]; }
+        case 'L': { static constexpr std::uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1F}; return g[r]; }
+        case 'M': { static constexpr std::uint8_t g[7]={0x11,0x1B,0x15,0x15,0x11,0x11,0x11}; return g[r]; }
+        case 'N': { static constexpr std::uint8_t g[7]={0x11,0x19,0x15,0x13,0x11,0x11,0x11}; return g[r]; }
+        case 'O': { static constexpr std::uint8_t g[7]={0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}; return g[r]; }
+        case 'P': { static constexpr std::uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}; return g[r]; }
+        case 'Q': { static constexpr std::uint8_t g[7]={0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}; return g[r]; }
+        case 'R': { static constexpr std::uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}; return g[r]; }
+        case 'S': { static constexpr std::uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}; return g[r]; }
+        case 'T': { static constexpr std::uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04}; return g[r]; }
+        case 'U': { static constexpr std::uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x11,0x0E}; return g[r]; }
+        case 'V': { static constexpr std::uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x0A,0x04}; return g[r]; }
+        case 'W': { static constexpr std::uint8_t g[7]={0x11,0x11,0x11,0x15,0x15,0x1B,0x11}; return g[r]; }
+        case 'X': { static constexpr std::uint8_t g[7]={0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}; return g[r]; }
+        case 'Y': { static constexpr std::uint8_t g[7]={0x11,0x11,0x0A,0x04,0x04,0x04,0x04}; return g[r]; }
+        case 'Z': { static constexpr std::uint8_t g[7]={0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}; return g[r]; }
+        default: return 0;
+    }
+}
+
+void stamp_text_bottom_right_rgba(std::uint8_t* rgba, int w, int h, std::string_view text) {
+    if (!rgba || w < 32 || h < 20 || text.empty()) return;
+    const int scale = std::clamp(std::min(w, h) / 360, 1, 4);
+    const int pad = 5 * scale;
+    const int char_w = 6 * scale;
+    const int box_w = std::min(w - pad * 2, static_cast<int>(text.size()) * char_w + pad * 2);
+    const int box_h = 7 * scale + pad * 2;
+    const int x0 = std::max(0, w - box_w - pad);
+    const int y0 = std::max(0, h - box_h - pad);
+
+    // Translucent dark backing plate
+    for (int y = y0; y < std::min(h, y0 + box_h); ++y) {
+        for (int x = x0; x < std::min(w, x0 + box_w); ++x) {
+            std::uint8_t* px = rgba + (static_cast<std::size_t>(y) * w + x) * 4u;
+            px[0] = static_cast<std::uint8_t>(px[0] * 35 / 100);
+            px[1] = static_cast<std::uint8_t>(px[1] * 35 / 100);
+            px[2] = static_cast<std::uint8_t>(px[2] * 35 / 100);
+        }
+    }
+
+    // Crisp Hazard Amber text pixels
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const int gx = x0 + pad + static_cast<int>(i) * char_w;
+        if (gx + 5 * scale >= w) break;
+        for (int r = 0; r < 7; ++r) {
+            const std::uint8_t bits = glyph_row(text[i], r);
+            for (int col = 0; col < 5; ++col) {
+                if (((bits >> (4 - col)) & 1u) == 0) continue;
+                for (int sy = 0; sy < scale; ++sy) {
+                    for (int sx = 0; sx < scale; ++sx) {
+                        const int px_x = gx + col * scale + sx;
+                        const int px_y = y0 + pad + r * scale + sy;
+                        if (px_x >= 0 && px_x < w && px_y >= 0 && px_y < h) {
+                            std::uint8_t* px = rgba + (static_cast<std::size_t>(px_y) * w + px_x) * 4u;
+                            px[0] = 245; px[1] = 166; px[2] = 35; px[3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+bool load_image_rgba_thumb(const std::filesystem::path& path,
+                           int max_dim,
+                           int& out_w,
+                           int& out_h,
+                           std::vector<std::uint8_t>& out_rgba) {
+    out_w = out_h = 0;
+    out_rgba.clear();
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const std::streamsize sz = in.tellg();
+    if (sz <= 0) return false;
+    in.seekg(0, std::ios::beg);
+    std::vector<unsigned char> raw(static_cast<std::size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(raw.data()), sz)) return false;
+
+    int w = 0, h = 0, ch = 0;
+    unsigned char* pixels = stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4);
+    if (!pixels || w <= 0 || h <= 0) return false;
+
+    int tw = w, th = h;
+    if (max_dim > 0 && std::max(w, h) > max_dim) {
+        const float sc = static_cast<float>(max_dim) / static_cast<float>(std::max(w, h));
+        tw = std::max(1, static_cast<int>(std::round(w * sc)));
+        th = std::max(1, static_cast<int>(std::round(h * sc)));
+    }
+    if (tw != w || th != h) {
+        out_rgba = resize_bilinear_rgba(pixels, w, h, tw, th);
+    } else {
+        out_rgba.assign(pixels, pixels + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+    }
+    out_w = tw;
+    out_h = th;
+    stbi_image_free(pixels);
+    return true;
+}
+
 ConvertItemResult convert_image(const std::filesystem::path& src,
                                 const std::filesystem::path& out_dir,
                                 const ConvertOptions& opts) {
@@ -198,6 +538,31 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
                                                     : std::filesystem::file_time_type{};
     const bool have_mtime = opts.preserve_timestamps && !ec;
     ec.clear();
+
+    // FastStone-style Rename-Only mode: bypasses pixel decode/re-encode completely
+    if (opts.rename_only) {
+        const std::string out_stem = format_output_stem_ex(opts, src.stem().string(), 0, 0, opts.seq_index);
+        bool should_skip = false;
+        res.dst = resolve_output_path(src, out_dir, opts, out_stem, src.extension().string(), should_skip);
+        if (should_skip) {
+            res.ok = true;
+            res.skipped = true;
+            res.bytes_after = res.bytes_before;
+            return res;
+        }
+        std::error_code cp_ec;
+        if (res.dst != src) {
+            std::filesystem::copy_file(src, res.dst, std::filesystem::copy_options::overwrite_existing, cp_ec);
+            if (cp_ec) {
+                res.error = "Failed copying renamed file.";
+                return res;
+            }
+            if (have_mtime) std::filesystem::last_write_time(res.dst, src_mtime, cp_ec);
+        }
+        res.bytes_after = std::filesystem::file_size(res.dst, cp_ec);
+        res.ok = true;
+        return res;
+    }
 
     std::ifstream in(src, std::ios::binary | std::ios::ate);
     if (!in) {
@@ -233,22 +598,47 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
     res.orig_h = work_h;
 
     int ow = work_w, oh = work_h;
-    if (opts.max_dimension > 0 && std::max(work_w, work_h) > opts.max_dimension) {
-        const float scale = static_cast<float>(opts.max_dimension) / static_cast<float>(std::max(work_w, work_h));
-        ow = std::max(1, static_cast<int>(std::round(work_w * scale)));
-        oh = std::max(1, static_cast<int>(std::round(work_h * scale)));
-    }
+    compute_target_dimensions(work_w, work_h, opts, ow, oh);
 
-    std::vector<std::uint8_t> resized;
-    const std::uint8_t* final_rgba = work_rgba;
+    std::vector<std::uint8_t> final_buf;
     if (ow != work_w || oh != work_h) {
-        resized = resize_bilinear_rgba(work_rgba, work_w, work_h, ow, oh);
-        final_rgba = resized.data();
+        final_buf = resize_bilinear_rgba(work_rgba, work_w, work_h, ow, oh);
+    } else if (opts.add_field_stamp || opts.rotate != RotateMode::None || opts.flip_h || opts.flip_v ||
+               opts.grayscale || opts.brightness != 0 || opts.contrast != 0) {
+        final_buf.assign(work_rgba, work_rgba + static_cast<std::size_t>(ow) * static_cast<std::size_t>(oh) * 4u);
     }
+    if (!final_buf.empty()) {
+        apply_pixel_adjustments_rgba(final_buf, ow, oh, opts);
+    }
+    if (opts.add_field_stamp && !final_buf.empty()) {
+        std::string label = opts.stamp_text;
+        if (label.empty()) {
+            const std::time_t now = std::time(nullptr);
+            std::tm tm_b{};
+#ifdef _WIN32
+            localtime_s(&tm_b, &now);
+#else
+            localtime_r(&now, &tm_b);
+#endif
+            char db[32];
+            std::snprintf(db, sizeof(db), "%04d-%02d-%02d", tm_b.tm_year + 1900, tm_b.tm_mon + 1, tm_b.tm_mday);
+            label = std::string(db) + " " + src.stem().string();
+        }
+        stamp_text_bottom_right_rgba(final_buf.data(), ow, oh, label);
+    }
+    const std::uint8_t* final_rgba = final_buf.empty() ? work_rgba : final_buf.data();
 
-    const std::filesystem::path target_dir = out_dir.empty() ? src.parent_path() : out_dir;
-    std::filesystem::create_directories(target_dir, ec);
-    res.dst = target_dir / (src.stem().string() + "_hb" + output_format_ext(opts.format));
+    const std::string out_stem = format_output_stem_ex(opts, src.stem().string(), ow, oh, opts.seq_index);
+    bool should_skip = false;
+    res.dst = resolve_output_path(src, out_dir, opts, out_stem, output_format_ext(opts.format), should_skip);
+    if (should_skip) {
+        stbi_image_free(pixels);
+        res.out_w = ow;
+        res.out_h = oh;
+        res.ok = true;
+        res.skipped = true;
+        return res;
+    }
 
     bool ok = false;
     if (opts.format == OutputFormat::Png) {
@@ -344,6 +734,244 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
     res.bytes_after = std::filesystem::file_size(res.dst, ec);
     res.ok = true;
     return res;
+}
+
+static bool prepare_oriented_rgba(const std::filesystem::path& src,
+                                  const ConvertOptions& opts,
+                                  int& ow,
+                                  int& oh,
+                                  std::vector<std::uint8_t>& out_rgba) {
+    out_rgba.clear();
+    std::ifstream in(src, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const std::streamsize raw_sz = in.tellg();
+    if (raw_sz <= 0) return false;
+    in.seekg(0, std::ios::beg);
+    std::vector<unsigned char> raw(static_cast<std::size_t>(raw_sz));
+    if (!in.read(reinterpret_cast<char*>(raw.data()), raw_sz)) return false;
+
+    int w = 0, h = 0, ch = 0;
+    unsigned char* pixels = stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4);
+    if (!pixels || w <= 0 || h <= 0) return false;
+
+    std::vector<std::uint8_t> oriented;
+    const std::uint8_t* work = pixels;
+    int ww = w, wh = h;
+    const int orient = opts.auto_orient ? read_jpeg_exif_orientation(raw.data(), raw.size()) : 1;
+    if (orient >= 2 && orient <= 8) {
+        int nw = w, nh = h;
+        oriented = apply_exif_orientation_rgba(pixels, w, h, orient, nw, nh);
+        if (!oriented.empty()) { work = oriented.data(); ww = nw; wh = nh; }
+    }
+
+    ow = ww; oh = wh;
+    compute_target_dimensions(ww, wh, opts, ow, oh);
+    if (ow != ww || oh != wh) {
+        out_rgba = resize_bilinear_rgba(work, ww, wh, ow, oh);
+    } else {
+        out_rgba.assign(work, work + static_cast<std::size_t>(ww) * static_cast<std::size_t>(wh) * 4u);
+    }
+    apply_pixel_adjustments_rgba(out_rgba, ow, oh, opts);
+    if (opts.add_field_stamp) {
+        std::string label = opts.stamp_text;
+        if (label.empty()) {
+            const std::time_t now = std::time(nullptr);
+            std::tm tm_b{};
+#ifdef _WIN32
+            localtime_s(&tm_b, &now);
+#else
+            localtime_r(&now, &tm_b);
+#endif
+            char db[32];
+            std::snprintf(db, sizeof(db), "%04d-%02d-%02d", tm_b.tm_year + 1900, tm_b.tm_mon + 1, tm_b.tm_mday);
+            label = std::string(db) + " " + src.stem().string();
+        }
+        stamp_text_bottom_right_rgba(out_rgba.data(), ow, oh, label);
+    }
+    stbi_image_free(pixels);
+    return true;
+}
+
+bool estimate_converted_image(const std::filesystem::path& src,
+                              const ConvertOptions& opts,
+                              int max_thumb_dim,
+                              std::uint64_t& out_bytes_before,
+                              std::uint64_t& out_bytes_after,
+                              int& out_w,
+                              int& out_h,
+                              int& thumb_w,
+                              int& thumb_h,
+                              std::vector<std::uint8_t>& thumb_rgba) {
+    out_bytes_before = out_bytes_after = 0;
+    out_w = out_h = thumb_w = thumb_h = 0;
+    thumb_rgba.clear();
+    std::error_code ec;
+    out_bytes_before = std::filesystem::file_size(src, ec);
+    if (ec) return false;
+
+    std::vector<std::uint8_t> work;
+    if (!prepare_oriented_rgba(src, opts, out_w, out_h, work)) return false;
+
+    std::vector<std::uint8_t> encoded;
+    if (opts.format == OutputFormat::Jpg) {
+        const int q = (opts.target_max_bytes > 0) ? 78 : std::clamp(opts.jpg_quality, 10, 100);
+        if (!encode_jpg_mem(work.data(), out_w, out_h, q, encoded)) return false;
+        if (opts.target_max_bytes > 0 && encoded.size() > opts.target_max_bytes) {
+            int lo = 15, hi = 90;
+            for (int i = 0; i < 6; ++i) {
+                const int mid = (lo + hi) / 2;
+                std::vector<std::uint8_t> trial;
+                if (!encode_jpg_mem(work.data(), out_w, out_h, mid, trial)) break;
+                if (trial.size() <= opts.target_max_bytes) { encoded = std::move(trial); lo = mid + 1; }
+                else hi = mid - 1;
+            }
+        }
+        out_bytes_after = encoded.size();
+        int dw = 0, dh = 0, dc = 0;
+        unsigned char* dec = stbi_load_from_memory(encoded.data(), static_cast<int>(encoded.size()), &dw, &dh, &dc, 4);
+        if (dec && dw > 0 && dh > 0) {
+            const float sc = (max_thumb_dim > 0 && std::max(dw, dh) > max_thumb_dim)
+                                 ? static_cast<float>(max_thumb_dim) / static_cast<float>(std::max(dw, dh))
+                                 : 1.0f;
+            thumb_w = std::max(1, static_cast<int>(std::round(dw * sc)));
+            thumb_h = std::max(1, static_cast<int>(std::round(dh * sc)));
+            thumb_rgba = (thumb_w != dw || thumb_h != dh)
+                             ? resize_bilinear_rgba(dec, dw, dh, thumb_w, thumb_h)
+                             : std::vector<std::uint8_t>(dec, dec + static_cast<std::size_t>(dw) * dh * 4u);
+            stbi_image_free(dec);
+            return true;
+        }
+    } else if (opts.format == OutputFormat::Png) {
+        stbi_write_png_to_func(write_vec_cb, &encoded, out_w, out_h, 4, work.data(), out_w * 4);
+        out_bytes_after = encoded.size();
+    } else {
+        stbi_write_bmp_to_func(write_vec_cb, &encoded, out_w, out_h, 4, work.data());
+        out_bytes_after = encoded.size();
+    }
+
+    const float sc = (max_thumb_dim > 0 && std::max(out_w, out_h) > max_thumb_dim)
+                         ? static_cast<float>(max_thumb_dim) / static_cast<float>(std::max(out_w, out_h))
+                         : 1.0f;
+    thumb_w = std::max(1, static_cast<int>(std::round(out_w * sc)));
+    thumb_h = std::max(1, static_cast<int>(std::round(out_h * sc)));
+    thumb_rgba = (thumb_w != out_w || thumb_h != out_h)
+                     ? resize_bilinear_rgba(work.data(), out_w, out_h, thumb_w, thumb_h)
+                     : work;
+    return true;
+}
+
+bool combine_images_to_pdf(const std::vector<std::filesystem::path>& images,
+                           const ConvertOptions& opts,
+                           const std::filesystem::path& out_pdf,
+                           std::string* error_out) {
+    if (images.empty()) {
+        if (error_out) *error_out = "No images provided.";
+        return false;
+    }
+
+    struct PdfPageImg {
+        int w = 0;
+        int h = 0;
+        std::vector<std::uint8_t> jpeg;
+    };
+    std::vector<PdfPageImg> pages;
+    pages.reserve(images.size());
+    const int q = std::clamp(opts.jpg_quality, 30, 95);
+    for (const auto& img_path : images) {
+        std::vector<std::uint8_t> rgba;
+        int pw = 0, ph = 0;
+        if (!prepare_oriented_rgba(img_path, opts, pw, ph, rgba)) continue;
+        std::vector<std::uint8_t> jpg;
+        if (!encode_jpg_mem(rgba.data(), pw, ph, q, jpg)) continue;
+        pages.push_back(PdfPageImg{pw, ph, std::move(jpg)});
+    }
+    if (pages.empty()) {
+        if (error_out) *error_out = "Failed to decode/encode any source images.";
+        return false;
+    }
+
+    std::ofstream out(out_pdf, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        if (error_out) *error_out = "Unable to open output PDF for writing.";
+        return false;
+    }
+
+    std::vector<std::uint64_t> offsets;
+    offsets.push_back(0); // obj 0 dummy
+    auto write_str = [&](std::string_view s) { out.write(s.data(), static_cast<std::streamsize>(s.size())); };
+    auto begin_obj = [&](int id) {
+        offsets.resize(std::max<std::size_t>(offsets.size(), static_cast<std::size_t>(id) + 1));
+        offsets[static_cast<std::size_t>(id)] = static_cast<std::uint64_t>(out.tellp());
+        write_str(std::to_string(id) + " 0 obj\n");
+    };
+
+    write_str("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    // obj 1: Catalog, obj 2: Pages, then per page: [img, content, page]
+    begin_obj(1);
+    write_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    std::string kids;
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        if (i > 0) kids.push_back(' ');
+        kids += std::to_string(3 + i * 3 + 2) + " 0 R";
+    }
+    begin_obj(2);
+    write_str("<< /Type /Pages /Kids [ " + kids + " ] /Count " + std::to_string(pages.size()) + " >>\nendobj\n");
+
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        const auto& pg = pages[i];
+        const int img_id = static_cast<int>(3 + i * 3);
+        const int cnt_id = img_id + 1;
+        const int pg_id = img_id + 2;
+
+        // Fit image onto Letter page (612x792) with 18pt margin, rotating to landscape when wider than tall
+        const bool landscape = pg.w > pg.h;
+        const double sheet_w = landscape ? 792.0 : 612.0;
+        const double sheet_h = landscape ? 612.0 : 792.0;
+        const double margin = 18.0;
+        const double scale = std::min((sheet_w - margin * 2.0) / pg.w, (sheet_h - margin * 2.0) / pg.h);
+        const double dw = pg.w * scale;
+        const double dh = pg.h * scale;
+        const double dx = (sheet_w - dw) * 0.5;
+        const double dy = (sheet_h - dh) * 0.5;
+
+        begin_obj(img_id);
+        char img_hdr[256];
+        std::snprintf(img_hdr, sizeof(img_hdr),
+                      "<< /Type /XObject /Subtype /Image /Width %d /Height %d "
+                      "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length %zu >>\nstream\n",
+                      pg.w, pg.h, pg.jpeg.size());
+        write_str(img_hdr);
+        out.write(reinterpret_cast<const char*>(pg.jpeg.data()), static_cast<std::streamsize>(pg.jpeg.size()));
+        write_str("\nendstream\nendobj\n");
+
+        char stream_body[160];
+        std::snprintf(stream_body, sizeof(stream_body), "q %.2f 0 0 %.2f %.2f %.2f cm /Im0 Do Q\n", dw, dh, dx, dy);
+        const std::string sb(stream_body);
+        begin_obj(cnt_id);
+        write_str("<< /Length " + std::to_string(sb.size()) + " >>\nstream\n" + sb + "endstream\nendobj\n");
+
+        begin_obj(pg_id);
+        char pg_dict[256];
+        std::snprintf(pg_dict, sizeof(pg_dict),
+                      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] "
+                      "/Resources << /XObject << /Im0 %d 0 R >> >> /Contents %d 0 R >>\nendobj\n",
+                      sheet_w, sheet_h, img_id, cnt_id);
+        write_str(pg_dict);
+    }
+
+    const std::uint64_t xref_pos = static_cast<std::uint64_t>(out.tellp());
+    write_str("xref\n0 " + std::to_string(offsets.size()) + "\n");
+    write_str("0000000000 65535 f \n");
+    for (std::size_t i = 1; i < offsets.size(); ++i) {
+        char entry[32];
+        std::snprintf(entry, sizeof(entry), "%010llu 00000 n \n", static_cast<unsigned long long>(offsets[i]));
+        write_str(entry);
+    }
+    write_str("trailer\n<< /Size " + std::to_string(offsets.size()) + " /Root 1 0 R >>\nstartxref\n" +
+              std::to_string(xref_pos) + "\n%%EOF\n");
+    out.flush();
+    return static_cast<bool>(out);
 }
 
 } // namespace hb::convert

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace hb::toolbox {
@@ -61,6 +62,20 @@ UsbKitResult export_offline_usb_kit(const std::vector<AppCatalogEntry>& catalog,
                                     bool portable,
                                     const std::filesystem::path& custom_repo_dir,
                                     const std::filesystem::path& dest_dir);
+enum class VerifyState : std::uint8_t {
+    Unchecked = 0,
+    Verified = 1,
+    Mismatch = 2,
+};
+
+VerifyState verify_local_manifest(const std::filesystem::path& exe_path,
+                                  const std::unordered_map<std::string, std::string>& sums);
+std::string read_exe_product_version(const std::filesystem::path& exe_path);
+void cleanup_stale_old_binary(const std::filesystem::path& current_exe);
+bool self_update_executable(const std::filesystem::path& current_exe,
+                            const std::string& download_url,
+                            std::string_view expected_sha256,
+                            std::string* error_out = nullptr);
 bool launch_process(const std::filesystem::path& exe_path,
                     const std::string& args,
                     bool wait_for_exit = false,
