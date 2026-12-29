@@ -51,12 +51,11 @@ bool is_portable_mode(int argc, char** argv) {
 
     const auto exe_dir = get_executable_dir();
     std::error_code ec;
-    if (std::filesystem::exists(exe_dir / ".portable", ec) && !ec) {
-        return true;
-    }
-    ec.clear();
-    if (std::filesystem::exists(exe_dir / "portable.txt", ec) && !ec) {
-        return true;
+    for (const char* marker : {".portable", "portable.txt", "portable.flag"}) {
+        if (std::filesystem::exists(exe_dir / marker, ec) && !ec) {
+            return true;
+        }
+        ec.clear();
     }
     return false;
 }

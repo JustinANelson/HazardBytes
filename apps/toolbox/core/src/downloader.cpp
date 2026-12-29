@@ -314,13 +314,21 @@ DownloadResult download_file_verified(const std::string& url_or_path,
     }
 
     ec.clear();
-    std::filesystem::rename(part, dest_path, ec);
-    if (ec) {
-        // Fallback when replacing an existing file on Windows.
-        std::filesystem::remove(dest_path, ec);
-        ec.clear();
-        std::filesystem::rename(part, dest_path, ec);
+#ifdef _WIN32
+    // Atomic replacement on Windows - preserves existing binary if move fails.
+    if (!MoveFileExW(part.c_str(), dest_path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD gle = GetLastError();
+        std::filesystem::remove(part, ec);
+        res.error = "Atomic replace failed (error " + std::to_string(gle) + "). Existing file preserved.";
+        if (progress != nullptr) {
+            progress->ok.store(false, std::memory_order_relaxed);
+            progress->done.store(true, std::memory_order_relaxed);
+        }
+        return res;
     }
+#else
+    std::filesystem::rename(part, dest_path, ec);
     if (ec) {
         std::filesystem::remove(part, ec);
         res.error = "Failed to finalize downloaded file: " + ec.message();
@@ -330,6 +338,7 @@ DownloadResult download_file_verified(const std::string& url_or_path,
         }
         return res;
     }
+#endif
 
     res.ok = true;
     if (progress != nullptr) {
@@ -337,6 +346,103 @@ DownloadResult download_file_verified(const std::string& url_or_path,
         progress->done.store(true, std::memory_order_relaxed);
     }
     return res;
+}
+
+std::unordered_map<std::string, std::string> parse_sha256sums(std::string_view text) {
+    std::unordered_map<std::string, std::string> out;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t nl = text.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? text.size() : (nl + 1);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.size() < 66) continue;
+        std::string_view hex = line.substr(0, 64);
+        bool hex_ok = true;
+        for (char ch : hex) {
+            if (!std::isxdigit(static_cast<unsigned char>(ch))) { hex_ok = false; break; }
+        }
+        if (!hex_ok) continue;
+        std::size_t name_start = 64;
+        while (name_start < line.size() && (line[name_start] == ' ' || line[name_start] == '\t' || line[name_start] == '*')) {
+            ++name_start;
+        }
+        if (name_start >= line.size()) continue;
+        std::string fname(line.substr(name_start));
+        std::string hash_low(hex);
+        for (char& ch : hash_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        out[fname] = hash_low;
+    }
+    return out;
+}
+
+std::unordered_map<std::string, std::string> fetch_sha256sums(const std::string& url_or_path) {
+    std::error_code ec;
+    const auto tmp = std::filesystem::temp_directory_path(ec) / "hb_sha256sums_cache.txt";
+    if (ec) return {};
+    const auto dl = download_file_verified(url_or_path, tmp);
+    if (!dl.ok) {
+        std::filesystem::remove(tmp, ec);
+        return {};
+    }
+    std::ifstream in(tmp, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::filesystem::remove(tmp, ec);
+    return parse_sha256sums(content);
+}
+
+std::string fetch_latest_release_tag(const std::string& repo_slug) {
+#ifdef _WIN32
+    const std::string path = "/" + repo_slug + "/releases/latest";
+    const std::wstring wpath = utf8_to_wide(path);
+    HINTERNET hSession = WinHttpOpen(L"HazardBytesToolbox/0.1.0-alpha.4",
+                                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                     WINHTTP_NO_PROXY_NAME,
+                                     WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return {};
+    HINTERNET hConnect = WinHttpConnect(hSession, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        return {};
+    }
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"HEAD", wpath.c_str(),
+                                            nullptr, WINHTTP_NO_REFERER,
+                                            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    std::string tag;
+    if (hRequest) {
+        DWORD no_redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &no_redir, sizeof(no_redir));
+        if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(hRequest, nullptr)) {
+            wchar_t loc[1024]{};
+            DWORD loc_sz = sizeof(loc);
+            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, loc, &loc_sz, WINHTTP_NO_HEADER_INDEX)) {
+                const int needed = WideCharToMultiByte(CP_UTF8, 0, loc, -1, nullptr, 0, nullptr, nullptr);
+                if (needed > 1) {
+                    std::string url(static_cast<std::size_t>(needed), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, loc, -1, url.data(), needed, nullptr, nullptr);
+                    if (!url.empty() && url.back() == '\0') url.pop_back();
+                    const std::string marker = "/releases/tag/";
+                    const std::size_t pos = url.find(marker);
+                    if (pos != std::string::npos) {
+                        tag = url.substr(pos + marker.size());
+                        const std::size_t end = tag.find_first_of("?#/\r\n");
+                        if (end != std::string::npos) tag.resize(end);
+                    }
+                }
+            }
+        }
+        WinHttpCloseHandle(hRequest);
+    }
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return tag;
+#else
+    (void)repo_slug;
+    return {};
+#endif
 }
 
 } // namespace hb::toolbox

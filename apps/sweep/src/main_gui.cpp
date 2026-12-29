@@ -6,7 +6,9 @@
 #include "hb/disk/triage.hpp"
 #include "hb/portable.hpp"
 #include "hb/ui/platform.hpp"
+#include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
+#include "hb/version.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -177,6 +179,7 @@ enum class ActiveTab {
     Duplicates = 3,
     Cleanup = 4,
     Startup = 5,
+    Installed = 6,
 };
 
 struct StartupState {
@@ -188,6 +191,7 @@ struct StartupState {
     std::vector<hb::disk::StartupEntry> pending_entries;
     bool scanned = false;
     bool only_flagged = false;
+    bool hide_microsoft_signed = false;
     bool include_ms_tasks = false;
     int context_index = -1;
     bool open_context_popup = false;
@@ -398,11 +402,18 @@ struct AppState {
     std::vector<hb::disk::DuplicateGroup> dup_groups;
     int dup_min_size_idx = 1;
 
-    // Cleanup, Startup & Triage
+    // Cleanup, Startup, Installed & Triage
     CleanupState cleanup;
     bool open_cleanup_confirm = false;
     StartupState startup;
     TriageState triage;
+    bool installed_loaded = false;
+    std::vector<hb::disk::InstalledApp> installed_apps;
+    std::vector<hb::disk::FolderGrowth> snap_diff_rows;
+    bool open_snap_diff_modal = false;
+    int force_tab = -1;
+    PendingPathPick save_snap_pick;
+    PendingPathPick diff_snap_pick;
 
     // Delete safety modal
     bool open_delete_modal = false;
@@ -593,8 +604,25 @@ int main(int argc, char** argv) {
     const auto wake_evt = static_cast<SDL_EventType>(SDL_RegisterEvents(1));
     app.folder_pick.wake_event = wake_evt;
     app.save_csv_pick.wake_event = wake_evt;
+    app.save_snap_pick.wake_event = wake_evt;
+    app.diff_snap_pick.wake_event = wake_evt;
 
-    std::string window_title = "HazardBytes Sweep";
+    std::string screenshot_path;
+    std::string scan_arg;
+    std::string tab_arg;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] == nullptr) continue;
+        const std::string_view arg(argv[i]);
+        if (arg == "--portable") continue;
+        if (arg == "--screenshot" && i + 1 < argc) { screenshot_path = argv[++i]; continue; }
+        if (arg == "--tab" && i + 1 < argc) { tab_arg = argv[++i]; continue; }
+        if (!arg.empty() && arg[0] != '-') scan_arg = std::string(arg);
+    }
+    if (tab_arg == "installed") app.force_tab = 6;
+    else if (tab_arg == "startup") app.force_tab = 5;
+    else if (tab_arg == "cleanup") app.force_tab = 4;
+
+    std::string window_title = std::string("HazardBytes Sweep v") + hb::kVersion;
     if (app.portable) window_title += " [Portable]";
     if (app.elevated) window_title += " [Admin]";
 
@@ -607,14 +635,16 @@ int main(int argc, char** argv) {
         SDL_Quit();
         return 1;
     }
+    SDL_SetWindowMinimumSize(window, 960, 640);
 
-    SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
+    SDL_Renderer* renderer = SDL_CreateRenderer(window, screenshot_path.empty() ? nullptr : "software");
+    if (renderer == nullptr) renderer = SDL_CreateRenderer(window, nullptr);
     if (renderer == nullptr) {
         SDL_DestroyWindow(window);
         SDL_Quit();
         return 1;
     }
-    SDL_SetRenderVSync(renderer, 1);
+    if (screenshot_path.empty()) SDL_SetRenderVSync(renderer, 1);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -622,23 +652,19 @@ int main(int argc, char** argv) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr;
 
-    hb::ui::load_system_font(15.0f);
-    hb::ui::apply_theme(app.dark_theme);
+    hb::ui::load_system_fonts(15.0f);
+    hb::ui::apply_theme(app.dark_theme, hb::ui::kAccentSweep);
 
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
 
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] != nullptr && std::string_view(argv[i]) != "--portable" && argv[i][0] != '-') {
-            app.start_scan(argv[i]);
-            break;
-        }
-    }
+    if (!scan_arg.empty()) app.start_scan(scan_arg);
 
     bool running = true;
     bool needs_redraw = true;
     bool was_busy = false;
-    int idle_frames_after_event = 2;
+    int idle_frames_after_event = screenshot_path.empty() ? 2 : 10;
+    int frame_counter = 0;
 
     while (running) {
         const bool scanning = app.scanner.is_running();
@@ -650,7 +676,9 @@ int main(int argc, char** argv) {
         const int wait_ms = (busy || idle_frames_after_event > 0) ? 16 : 250;
 
         SDL_Event ev;
-        if (SDL_WaitEventTimeout(&ev, wait_ms)) {
+        if (screenshot_path.empty()
+                ? SDL_WaitEventTimeout(&ev, wait_ms)
+                : SDL_PollEvent(&ev)) {
             do {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
                 if (ev.type == SDL_EVENT_QUIT) {
@@ -663,6 +691,7 @@ int main(int argc, char** argv) {
                 idle_frames_after_event = 3;
             } while (SDL_PollEvent(&ev));
         }
+        if (!screenshot_path.empty()) needs_redraw = true;
 
         // Folder picker result
         {
@@ -706,6 +735,31 @@ int main(int argc, char** argv) {
                 app.show_toast(ok ? ("Exported CSV: " + save_path) : "CSV export failed.");
                 needs_redraw = true;
                 idle_frames_after_event = 3;
+            }
+        }
+
+        // Snapshot save/diff dialog results
+        {
+            std::string snap_p;
+            {
+                std::lock_guard<std::mutex> lock(app.save_snap_pick.mutex);
+                if (app.save_snap_pick.has_value) { snap_p = std::move(app.save_snap_pick.path); app.save_snap_pick.has_value = false; }
+            }
+            if (!snap_p.empty() && app.tree && !app.tree->nodes.empty()) {
+                app.show_toast(hb::disk::save_dir_snapshot(*app.tree, fs_path_from_utf8(snap_p))
+                                   ? ("Saved snapshot: " + snap_p)
+                                   : "Failed to save snapshot.");
+                needs_redraw = true;
+            }
+            std::string diff_p;
+            {
+                std::lock_guard<std::mutex> lock(app.diff_snap_pick.mutex);
+                if (app.diff_snap_pick.has_value) { diff_p = std::move(app.diff_snap_pick.path); app.diff_snap_pick.has_value = false; }
+            }
+            if (!diff_p.empty() && app.tree && !app.tree->nodes.empty()) {
+                app.snap_diff_rows = hb::disk::diff_with_snapshot(*app.tree, fs_path_from_utf8(diff_p), 100);
+                app.open_snap_diff_modal = true;
+                needs_redraw = true;
             }
         }
 
@@ -791,9 +845,17 @@ int main(int argc, char** argv) {
             ImGuiWindowFlags_NoMove |
             ImGuiWindowFlags_NoResize |
             ImGuiWindowFlags_NoSavedSettings |
-            ImGuiWindowFlags_NoBringToFrontOnFocus;
+            ImGuiWindowFlags_NoBringToFrontOnFocus |
+            ImGuiWindowFlags_NoScrollbar |
+            ImGuiWindowFlags_NoScrollWithMouse;
 
         ImGui::Begin("HazardBytesDiskRoot", nullptr, kRootFlags);
+
+        // --- Brand Header ---
+        {
+            const std::string sub = std::string("v") + hb::kVersion + "  -  Disk Analyzer, Cleanup & Startup Auditor";
+            hb::ui::draw_brand_header("Sweep", sub.c_str(), hb::ui::kAccentSweep, app.portable, app.dark_theme);
+        }
 
         // --- Top Toolbar ---
         {
@@ -816,30 +878,30 @@ int main(int argc, char** argv) {
                 ImGui::EndCombo();
             }
 
-            ImGui::SameLine();
+            hb::ui::same_line_wrap(76.0f, 6.0f);
             if (ImGui::Button("Folder...")) {
                 SDL_ShowOpenFolderDialog(on_path_picked, &app.folder_pick, window,
                                          app.target_path.empty() ? nullptr : app.target_path.c_str(), false);
             }
 
-            ImGui::SameLine();
+            hb::ui::same_line_wrap(64.0f, 6.0f);
             if (scanning) {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.22f, 0.24f, 1.0f));
                 if (ImGui::Button("Cancel")) app.scanner.cancel();
                 ImGui::PopStyleColor();
             } else {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.84f, 1.0f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.54f, 0.94f, 1.0f));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kAccentSweep);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.98f, 0.56f, 0.24f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.09f, 0.11f, 1.0f));
                 if (ImGui::Button("Scan")) app.start_scan(app.target_path);
                 ImGui::PopStyleColor(3);
             }
 
-            ImGui::SameLine();
+            hb::ui::same_line_wrap(170.0f, 6.0f);
             ImGui::SetNextItemWidth(170.0f);
             ImGui::InputTextWithHint("##filter", "Filter...", app.filter_buf, sizeof(app.filter_buf));
 
-            ImGui::SameLine();
+            hb::ui::same_line_wrap(88.0f, 6.0f);
             ImGui::BeginDisabled(!app.tree || app.tree->nodes.empty());
             if (ImGui::Button("Export CSV")) {
                 app.pending_export_tab = app.active_tab;
@@ -847,19 +909,24 @@ int main(int argc, char** argv) {
                 SDL_ShowSaveFileDialog(on_path_picked, &app.save_csv_pick, window,
                                        kCsvFilters, 2, "hazardbytes_sweep_export.csv");
             }
+            hb::ui::same_line_wrap(84.0f, 6.0f);
+            if (ImGui::Button("Save Snap")) {
+                static constexpr SDL_DialogFileFilter kSnapFilters[] = {{"Snapshot TSV", "hbsnap"}, {"All files", "*"}};
+                SDL_ShowSaveFileDialog(on_path_picked, &app.save_snap_pick, window,
+                                       kSnapFilters, 2, "drive_snapshot.hbsnap");
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save folder sizes now to compare later ('What Ate My Disk?')");
+            hb::ui::same_line_wrap(80.0f, 6.0f);
+            if (ImGui::Button("Diff Snap")) {
+                static constexpr SDL_DialogFileFilter kSnapFilters[] = {{"Snapshot TSV", "hbsnap"}, {"All files", "*"}};
+                SDL_ShowOpenFileDialog(on_path_picked, &app.diff_snap_pick, window,
+                                       kSnapFilters, 2, nullptr, false);
+            }
             ImGui::EndDisabled();
-
-            float right_w = 56.0f;
-            if (app.portable) right_w += 72.0f;
-#ifdef _WIN32
-            if (!app.elevated) right_w += 96.0f;
-#endif
-            const float cursor_x = ImGui::GetWindowContentRegionMax().x - right_w;
-            if (cursor_x > ImGui::GetCursorPosX()) ImGui::SameLine(cursor_x);
-            else ImGui::SameLine();
 
 #ifdef _WIN32
             if (!app.elevated) {
+                hb::ui::same_line_wrap(100.0f, 8.0f);
                 if (ImGui::SmallButton("Admin (MFT)")) {
                     std::string relaunch_args;
                     if (app.portable) relaunch_args += "--portable ";
@@ -869,24 +936,8 @@ int main(int argc, char** argv) {
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("Relaunch elevated for fast read-only NTFS MFT scanning");
                 }
-                ImGui::SameLine();
             }
 #endif
-            if (app.portable) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.36f, 0.48f, 0.70f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.10f, 0.36f, 0.48f, 0.70f));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.90f, 1.0f, 1.0f));
-                ImGui::SmallButton("Portable");
-                ImGui::PopStyleColor(3);
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Config dir: %s", app.config_dir.string().c_str());
-                }
-                ImGui::SameLine();
-            }
-            if (ImGui::SmallButton(app.dark_theme ? "Light" : "Dark")) {
-                app.dark_theme = !app.dark_theme;
-                hb::ui::apply_theme(app.dark_theme);
-            }
         }
 
         // --- Breadcrumb Bar ---
@@ -1445,7 +1496,7 @@ int main(int argc, char** argv) {
                                         "  - Windows Temp & Crash Dumps\n"
                                         "  - Explorer thumbnail caches (thumbcache_*.db only)\n"
                                         "  - DirectX / NVIDIA / AMD GPU shader caches\n"
-                                        "  - Browser web caches (cache only — never cookies, logins, or history)\n"
+                                        "  - Browser web caches (cache only - never cookies, logins, or history)\n"
                                         "  - Optional dev caches (npm, pip, NuGet, Cargo) & Recycle Bin");
                 } else if (ImGui::BeginTable("CleanupTable", 5,
                                              ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg |
@@ -1497,7 +1548,8 @@ int main(int argc, char** argv) {
             }
 
             // ==================== TAB 6: STARTUP ====================
-            if (ImGui::BeginTabItem("Startup")) {
+            if (ImGui::BeginTabItem("Startup", nullptr, app.force_tab == 5 ? ImGuiTabItemFlags_SetSelected : 0)) {
+                if (app.force_tab == 5) app.force_tab = -1;
                 app.active_tab = ActiveTab::Startup;
                 if (!app.startup.scanned && !startup_busy) {
                     app.startup.start_scan(app.startup.include_ms_tasks);
@@ -1511,9 +1563,11 @@ int main(int argc, char** argv) {
                 }
                 ImGui::EndDisabled();
 
-                ImGui::SameLine();
+                hb::ui::same_line_wrap(180.0f, 8.0f);
                 ImGui::Checkbox("Only Unsigned / Flagged", &app.startup.only_flagged);
-                ImGui::SameLine();
+                hb::ui::same_line_wrap(175.0f, 8.0f);
+                ImGui::Checkbox("Hide Microsoft Signed", &app.startup.hide_microsoft_signed);
+                hb::ui::same_line_wrap(170.0f, 8.0f);
                 if (ImGui::Checkbox("Show Microsoft Tasks", &app.startup.include_ms_tasks) && !startup_busy) {
                     app.startup.start_scan(app.startup.include_ms_tasks);
                 }
@@ -1554,6 +1608,12 @@ int main(int argc, char** argv) {
                                                 e.suspicious_location ||
                                                 e.signature.status == hb::disk::SignatureStatus::Unsigned ||
                                                 e.signature.status == hb::disk::SignatureStatus::SignedUntrusted;
+                        const bool is_ms_signed = (e.signature.status == hb::disk::SignatureStatus::SignedValid &&
+                                                   contains_icase(e.signature.signer, "microsoft"));
+                        if (app.startup.hide_microsoft_signed && is_ms_signed &&
+                            e.target_exists && !e.suspicious_location) {
+                            continue;
+                        }
                         if (app.startup.only_flagged && !is_flagged) continue;
                         if (!filter_str.empty() &&
                             !contains_icase(e.name, filter_str) &&
@@ -1630,7 +1690,95 @@ int main(int argc, char** argv) {
                 ImGui::EndTabItem();
             }
 
+            // ==================== TAB 7: INSTALLED APPS ====================
+            if (ImGui::BeginTabItem("Installed", nullptr, app.force_tab == 6 ? ImGuiTabItemFlags_SetSelected : 0)) {
+                if (app.force_tab == 6) app.force_tab = -1;
+                app.active_tab = ActiveTab::Installed;
+                if (!app.installed_loaded) {
+                    app.installed_apps = hb::disk::enumerate_installed_apps();
+                    app.installed_loaded = true;
+                }
+                if (ImGui::Button("Refresh List")) {
+                    app.installed_apps = hb::disk::enumerate_installed_apps();
+                }
+                ImGui::SameLine();
+                ImGui::Text("%zu installed applications (sorted by estimated size)", app.installed_apps.size());
+
+                const float pane_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - status_bar_h);
+                ImGui::BeginChild("InstalledPane", ImVec2(0.0f, pane_h), true);
+                if (ImGui::BeginTable("InstalledTable", 5,
+                                      ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg |
+                                          ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY |
+                                          ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("Application", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+                    ImGui::TableSetupColumn("Publisher", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+                    ImGui::TableSetupColumn("Version", ImGuiTableColumnFlags_WidthFixed, 100.0f);
+                    ImGui::TableSetupColumn("Est. Size", ImGuiTableColumnFlags_WidthFixed, 92.0f);
+                    ImGui::TableSetupColumn("Installed", ImGuiTableColumnFlags_WidthFixed, 88.0f);
+                    ImGui::TableHeadersRow();
+
+                    const std::string filter_str(app.filter_buf);
+                    for (std::size_t i = 0; i < app.installed_apps.size(); ++i) {
+                        const auto& a = app.installed_apps[i];
+                        if (!filter_str.empty() &&
+                            !contains_icase(a.name, filter_str) &&
+                            !contains_icase(a.publisher, filter_str)) continue;
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::PushID(static_cast<int>(i));
+                        ImGui::Selectable(a.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns);
+                        if (ImGui::BeginPopupContextItem("AppCtx")) {
+                            if (!a.install_location.empty() && ImGui::MenuItem("Reveal Install Folder")) {
+                                hb::ui::reveal_in_file_manager(fs_path_from_utf8(a.install_location));
+                            }
+                            if (ImGui::MenuItem("Copy Name")) ImGui::SetClipboardText(a.name.c_str());
+                            ImGui::EndPopup();
+                        }
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::TextDisabled("%s", a.publisher.c_str());
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::TextDisabled("%s", a.version.c_str());
+                        ImGui::TableSetColumnIndex(3);
+                        if (a.estimated_bytes > 0) ImGui::TextUnformatted(hb::format_bytes(a.estimated_bytes).c_str());
+                        else ImGui::TextDisabled("-");
+                        ImGui::TableSetColumnIndex(4);
+                        ImGui::TextDisabled("%s", a.install_date.c_str());
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+
             ImGui::EndTabBar();
+        }
+
+        // Snapshot Diff Modal
+        if (app.open_snap_diff_modal) {
+            ImGui::OpenPopup("SnapshotDiffModal");
+            app.open_snap_diff_modal = false;
+        }
+        if (ImGui::BeginPopupModal("SnapshotDiffModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::Text("What Ate My Disk? - Folder Growth vs. Snapshot (%zu changes)", app.snap_diff_rows.size());
+            ImGui::Separator();
+            ImGui::BeginChild("SnapDiffList", ImVec2(660.0f, 300.0f), true);
+            if (app.snap_diff_rows.empty()) {
+                ImGui::TextDisabled("No folder size changes >= 1 MB detected.");
+            } else {
+                for (const auto& g : app.snap_diff_rows) {
+                    const bool grew = g.delta_bytes > 0;
+                    const std::uint64_t mag = static_cast<std::uint64_t>(grew ? g.delta_bytes : -g.delta_bytes);
+                    ImGui::TextColored(grew ? ImVec4(0.95f, 0.45f, 0.40f, 1.0f) : ImVec4(0.32f, 0.82f, 0.50f, 1.0f),
+                                       "%c%s", grew ? '+' : '-', hb::format_bytes(mag).c_str());
+                    ImGui::SameLine(100.0f);
+                    ImGui::TextUnformatted(g.path.c_str());
+                }
+            }
+            ImGui::EndChild();
+            if (ImGui::Button("Close", ImVec2(100, 0))) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
         }
 
         // Startup Context Menu
@@ -1774,7 +1922,7 @@ int main(int argc, char** argv) {
                 }
                 ImGui::TextColored(sig_col, "Signature: %s%s%s",
                                    hb::disk::signature_status_name(sig.status),
-                                   sig.signer.empty() ? "" : " — ",
+                                   sig.signer.empty() ? "" : " - ",
                                    sig.signer.c_str());
                 if (!sig.detail.empty()) {
                     ImGui::TextDisabled("%s", sig.detail.c_str());
@@ -1794,7 +1942,7 @@ int main(int argc, char** argv) {
                         SDL_OpenURL(url.c_str());
                     }
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Opens your browser to look up the hash only — never uploads the file.");
+                        ImGui::SetTooltip("Opens your browser to look up the hash only - never uploads the file.");
                     }
                     ImGui::SameLine();
                 }
@@ -1858,8 +2006,9 @@ int main(int argc, char** argv) {
         ImGui::Separator();
         {
             const auto snap = app.scanner.snapshot_progress();
+            if (hb::ui::fonts().mono) ImGui::PushFont(hb::ui::fonts().mono);
             if (!app.toast_message.empty() && ImGui::GetTime() < app.toast_expire_time) {
-                ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.98f, 1.0f), "%s", app.toast_message.c_str());
+                ImGui::TextColored(hb::ui::accent_fg(hb::ui::kAccentSweep, app.dark_theme), "%s", app.toast_message.c_str());
             } else if (snap.running) {
                 ImGui::Text("Scanning... %s files · %s dirs · %s · %.1fs",
                             format_count(snap.files_scanned).c_str(),
@@ -1885,15 +2034,24 @@ int main(int argc, char** argv) {
             } else {
                 ImGui::TextDisabled("Ready · %s mode", app.portable ? "Portable" : "Installed");
             }
+            if (hb::ui::fonts().mono) ImGui::PopFont();
         }
 
         ImGui::End();
 
         ImGui::Render();
-        SDL_SetRenderDrawColor(renderer, 18, 22, 28, 255);
+        unsigned char cr = 17, cg = 18, cb = 21;
+        hb::ui::get_clear_rgb(app.dark_theme, cr, cg, cb);
+        SDL_SetRenderDrawColor(renderer, cr, cg, cb, 255);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
-        SDL_RenderPresent(renderer);
+
+        ++frame_counter;
+        if (!screenshot_path.empty() && !scanning && frame_counter >= 6) {
+            hb::ui::save_renderer_png(renderer, screenshot_path);
+            running = false;
+        }
+        if (screenshot_path.empty()) SDL_RenderPresent(renderer);
     }
 
     app.dup_scanner.cancel();

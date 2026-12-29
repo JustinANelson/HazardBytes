@@ -9,6 +9,7 @@
 #include "hb/toolbox/catalog.hpp"
 #include "hb/toolbox/downloader.hpp"
 #include "hb/ui/platform.hpp"
+#include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
 
 #include <SDL3/SDL.h>
@@ -131,7 +132,7 @@ struct AppJobState {
                 if (!res.launched) {
                     done_msg = "Run Once failed: " + res.error;
                 } else if (res.cleaned_up) {
-                    done_msg = app.name + " closed — temporary files removed (zero trace).";
+                    done_msg = app.name + " closed - temporary files removed (zero trace).";
                 } else {
                     done_msg = app.name + " closed (some temp files may still be releasing).";
                 }
@@ -306,12 +307,38 @@ struct ToolboxState {
     QuickStartupState quick_startup;
     QuickTriageState quick_triage;
 
+    std::atomic<bool> update_checking{false};
+    std::mutex update_mutex;
+    bool has_update_result = false;
+    std::string latest_tag;
+    std::thread update_worker;
+
     PendingPathPick repo_pick;
+    PendingPathPick usb_kit_pick;
     PendingPathPick scan_folder_pick;
     PendingPathPick triage_file_pick;
 
     std::string toast_msg;
     double toast_until = 0.0;
+
+    ~ToolboxState() {
+        if (update_worker.joinable()) update_worker.join();
+    }
+
+    void start_update_check() {
+        if (update_checking.load()) return;
+        if (update_worker.joinable()) update_worker.join();
+        update_checking.store(true, std::memory_order_release);
+        update_worker = std::thread([this]() {
+            const std::string tag = hb::toolbox::fetch_latest_release_tag();
+            {
+                std::lock_guard<std::mutex> lock(update_mutex);
+                latest_tag = tag;
+                has_update_result = true;
+            }
+            update_checking.store(false, std::memory_order_release);
+        });
+    }
 
     void show_toast(std::string msg, double secs = 5.0) {
         toast_msg = std::move(msg);
@@ -333,25 +360,36 @@ int main(int argc, char** argv) {
 
     const auto wake_evt = static_cast<SDL_EventType>(SDL_RegisterEvents(1));
     app.repo_pick.wake_event = wake_evt;
+    app.usb_kit_pick.wake_event = wake_evt;
     app.scan_folder_pick.wake_event = wake_evt;
     app.triage_file_pick.wake_event = wake_evt;
 
     std::string title = "HazardBytes Toolbox";
     if (app.portable) title += " [Portable]";
 
+    std::string screenshot_path;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] == nullptr) continue;
+        const std::string_view arg(argv[i]);
+        if (arg == "--light") { app.dark_theme = false; continue; }
+        if (arg == "--screenshot" && i + 1 < argc) { screenshot_path = argv[++i]; continue; }
+    }
+
     SDL_Window* window = SDL_CreateWindow(
-        title.c_str(), 1080, 720, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        title.c_str(), 1120, 740, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window == nullptr) {
         SDL_Quit();
         return 1;
     }
-    SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
+    SDL_SetWindowMinimumSize(window, 940, 660);
+    SDL_Renderer* renderer = SDL_CreateRenderer(window, screenshot_path.empty() ? nullptr : "software");
+    if (renderer == nullptr) renderer = SDL_CreateRenderer(window, nullptr);
     if (renderer == nullptr) {
         SDL_DestroyWindow(window);
         SDL_Quit();
         return 1;
     }
-    SDL_SetRenderVSync(renderer, 1);
+    if (screenshot_path.empty()) SDL_SetRenderVSync(renderer, 1);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -359,8 +397,8 @@ int main(int argc, char** argv) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr;
 
-    hb::ui::load_system_font(15.0f);
-    hb::ui::apply_theme(app.dark_theme);
+    hb::ui::load_system_fonts(15.0f);
+    hb::ui::apply_theme(app.dark_theme, hb::ui::kAccentToolbox);
 
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
@@ -368,7 +406,8 @@ int main(int argc, char** argv) {
     bool running = true;
     bool needs_redraw = true;
     bool was_busy = false;
-    int idle_frames = 2;
+    int idle_frames = screenshot_path.empty() ? 2 : 8;
+    int frame_counter = 0;
 
     while (running) {
         const bool job_busy = app.job.running.load(std::memory_order_acquire);
@@ -379,7 +418,9 @@ int main(int argc, char** argv) {
         const bool busy = job_busy || scan_busy || clean_busy || startup_busy || triage_busy;
 
         SDL_Event ev;
-        if (SDL_WaitEventTimeout(&ev, (busy || idle_frames > 0) ? 16 : 250)) {
+        if (screenshot_path.empty()
+                ? SDL_WaitEventTimeout(&ev, (busy || idle_frames > 0) ? 16 : 250)
+                : SDL_PollEvent(&ev)) {
             do {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
                 if (ev.type == SDL_EVENT_QUIT) running = false;
@@ -389,6 +430,7 @@ int main(int argc, char** argv) {
                 idle_frames = 3;
             } while (SDL_PollEvent(&ev));
         }
+        if (!screenshot_path.empty()) needs_redraw = true;
 
         // Dialog results
         auto take_pick = [](PendingPathPick& p) -> std::string {
@@ -401,6 +443,30 @@ int main(int argc, char** argv) {
             app.custom_repo_dir = fs_path_from_utf8(repo);
             app.show_toast("Local repo folder set: " + repo);
             needs_redraw = true;
+        }
+        if (std::string kit_dir = take_pick(app.usb_kit_pick); !kit_dir.empty()) {
+            const std::filesystem::path self_exe = argv[0] ? fs_path_from_utf8(argv[0]) : (app.exe_dir / "hb_toolbox.exe");
+            const auto r = hb::toolbox::export_offline_usb_kit(
+                app.catalog, self_exe, app.exe_dir, app.portable, app.custom_repo_dir, fs_path_from_utf8(kit_dir));
+            app.show_toast(r.ok
+                               ? ("Exported Offline USB Kit (" + std::to_string(r.files_copied) + " files incl. portable.flag).")
+                               : ("USB Kit export failed: " + r.error), 6.0);
+            needs_redraw = true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(app.update_mutex);
+            if (app.has_update_result) {
+                app.has_update_result = false;
+                if (app.latest_tag.empty()) {
+                    app.show_toast("Update check offline or unavailable (GitHub unreachable).");
+                } else {
+                    const std::string cur = std::string("v") + hb::kVersion;
+                    app.show_toast(app.latest_tag == cur
+                                       ? ("Up to date (" + cur + ").")
+                                       : ("Latest release: " + app.latest_tag + " (current: " + cur + ")."), 7.0);
+                }
+                needs_redraw = true;
+            }
         }
         if (std::string folder = take_pick(app.scan_folder_pick); !folder.empty()) {
             app.quick_scanner.start(folder);
@@ -472,30 +538,14 @@ int main(int argc, char** argv) {
         ImGui::Begin("HazardBytesToolboxRoot", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
-                         ImGuiWindowFlags_NoBringToFrontOnFocus);
+                         ImGuiWindowFlags_NoBringToFrontOnFocus |
+                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
         // Header bar
         {
-            ImGui::Text("HazardBytes Toolbox");
-            ImGui::SameLine();
-            ImGui::TextDisabled("v%s  ·  Launcher, Verified Downloader & Zero-Install Quick Run", hb::kVersion);
-            const float right_w = app.portable ? 128.0f : 56.0f;
-            const float cx = ImGui::GetWindowContentRegionMax().x - right_w;
-            if (cx > ImGui::GetCursorPosX()) ImGui::SameLine(cx);
-            else ImGui::SameLine();
-            if (app.portable) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.36f, 0.48f, 0.70f));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.90f, 1.0f, 1.0f));
-                ImGui::SmallButton("Portable");
-                ImGui::PopStyleColor(2);
-                ImGui::SameLine();
-            }
-            if (ImGui::SmallButton(app.dark_theme ? "Light" : "Dark")) {
-                app.dark_theme = !app.dark_theme;
-                hb::ui::apply_theme(app.dark_theme);
-            }
+            const std::string sub = std::string("v") + hb::kVersion + "  -  Launcher, Verified Downloader & Zero-Install Quick Run";
+            hb::ui::draw_brand_header("Toolbox", sub.c_str(), hb::ui::kAccentToolbox, app.portable, app.dark_theme);
         }
-        ImGui::Separator();
 
         const float status_h = ImGui::GetFrameHeight() + 10.0f;
 
@@ -514,6 +564,27 @@ int main(int argc, char** argv) {
                     ImGui::TextUnformatted(app.custom_repo_dir.string().c_str());
                     ImGui::SameLine();
                     if (ImGui::SmallButton("Clear")) app.custom_repo_dir.clear();
+                }
+                hb::ui::same_line_wrap(145.0f, 8.0f);
+                if (ImGui::Button("Export USB Kit...")) {
+                    SDL_ShowOpenFolderDialog(on_path_picked, &app.usb_kit_pick, window, nullptr, false);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Copies Toolbox, all ready apps, companion DLLs & portable.flag to a folder/USB drive.");
+                }
+                hb::ui::same_line_wrap(120.0f, 6.0f);
+                const bool chk_busy = app.update_checking.load(std::memory_order_acquire);
+                ImGui::BeginDisabled(chk_busy);
+                if (ImGui::Button(chk_busy ? "Checking..." : "Check Updates")) {
+                    app.start_update_check();
+                }
+                ImGui::EndDisabled();
+                if (!app.latest_tag.empty()) {
+                    hb::ui::same_line_wrap(130.0f, 8.0f);
+                    const bool is_new = (app.latest_tag != (std::string("v") + hb::kVersion));
+                    hb::ui::draw_badge(is_new ? ("NEW: " + app.latest_tag).c_str() : "UP TO DATE",
+                                       is_new ? hb::ui::kHazardAmber : hb::ui::ok_fg(app.dark_theme),
+                                       app.dark_theme);
                 }
 
                 if (job_busy) {
@@ -535,84 +606,130 @@ int main(int argc, char** argv) {
                 }
 
                 ImGui::Spacing();
-                const float list_h = std::max(120.0f, ImGui::GetContentRegionAvail().y - status_h);
-                ImGui::BeginChild("AppCards", ImVec2(0.0f, list_h), false);
-                for (std::size_t i = 0; i < app.catalog.size(); ++i) {
-                    const auto& entry = app.catalog[i];
-                    const auto local_exe = hb::toolbox::find_local_app_exe(
-                        entry, app.exe_dir, app.portable, app.custom_repo_dir);
-                    const bool has_local = !local_exe.empty();
-                    const bool has_remote = !entry.download_url.empty();
+                const float list_h = std::max(160.0f, ImGui::GetContentRegionAvail().y - status_h);
+                const float card_h = std::clamp((list_h - 28.0f) / 3.0f, 146.0f, 162.0f);
+                ImGui::BeginChild("AppCards", ImVec2(0.0f, list_h), false,
+                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                const auto& f = hb::ui::fonts();
+                const ImVec4 app_accent = hb::ui::kHazardAmber;
 
-                    ImGui::PushID(static_cast<int>(i));
-                    ImGui::BeginChild("Card", ImVec2(0.0f, 118.0f), true);
-                    ImGui::Text("%s", entry.name.c_str());
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("v%s", entry.version.c_str());
-                    ImGui::SameLine();
-                    if (entry.coming_soon) {
-                        ImGui::TextColored(ImVec4(0.68f, 0.72f, 0.78f, 1.0f), "[Coming Soon]");
-                    } else if (has_local) {
-                        ImGui::TextColored(ImVec4(0.28f, 0.82f, 0.48f, 1.0f), "[Ready Locally]");
-                    } else if (has_remote) {
-                        ImGui::TextColored(ImVec4(0.42f, 0.74f, 1.0f, 1.0f), "[Downloadable]");
-                    } else {
-                        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "[Not Found Locally]");
-                    }
+                ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f, 4.0f));
+                if (ImGui::BeginTable("AppGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    for (std::size_t i = 0; i < app.catalog.size(); ++i) {
+                        if (i % 2 == 0) ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(static_cast<int>(i % 2));
 
-                    ImGui::TextWrapped("%s", entry.tagline.c_str());
-                    if (has_local) {
-                        ImGui::TextDisabled("%s", local_exe.string().c_str());
-                    } else {
-                        ImGui::TextDisabled("%s", entry.coming_soon
-                                                     ? "Planned App #2 (PDFium, Apache-2.0)."
-                                                     : "Place exe next to Toolbox or choose a repo folder.");
-                    }
+                        const auto& entry = app.catalog[i];
+                        const auto local_exe = hb::toolbox::find_local_app_exe(
+                            entry, app.exe_dir, app.portable, app.custom_repo_dir);
+                        const bool has_local = !local_exe.empty();
+                        const bool has_remote = !entry.download_url.empty();
 
-                    ImGui::Spacing();
-                    ImGui::BeginDisabled(!has_local || job_busy);
-                    if (ImGui::Button("Launch")) {
-                        std::string err;
-                        if (!hb::toolbox::launch_process(local_exe, app.portable ? "--portable" : "", false, &err)) {
-                            app.show_toast("Launch failed: " + err);
+                        ImGui::PushID(static_cast<int>(i));
+                        const ImVec2 card_pos = ImGui::GetCursorScreenPos();
+                        const float card_w = ImGui::GetContentRegionAvail().x;
+
+                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 11.0f));
+                        ImGui::BeginChild("Card", ImVec2(card_w, card_h), true,
+                                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+                        // Row 1: Monospace index tag + bold title + version + right-aligned status pill
+                        if (f.mono) ImGui::PushFont(f.mono);
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+                        ImGui::TextColored(hb::ui::accent_fg(app_accent, app.dark_theme), "%02zu", i + 1);
+                        if (f.mono) ImGui::PopFont();
+                        ImGui::SameLine(0.0f, 8.0f);
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 2.0f);
+                        if (f.bold) ImGui::PushFont(f.bold);
+                        ImGui::TextUnformatted(entry.name.c_str());
+                        if (f.bold) ImGui::PopFont();
+                        ImGui::SameLine(0.0f, 8.0f);
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+                        ImGui::TextDisabled("v%s", entry.version.c_str());
+
+                        const char* status_txt = "MISSING";
+                        ImVec4 status_col = hb::ui::warn_fg(app.dark_theme);
+                        if (entry.coming_soon) { status_txt = "SOON"; status_col = hb::ui::muted_fg(app.dark_theme); }
+                        else if (has_local)    { status_txt = "READY"; status_col = hb::ui::ok_fg(app.dark_theme); }
+                        else if (has_remote)   { status_txt = "DOWNLOAD"; status_col = hb::ui::kHazardAmber; }
+
+                        const float badge_est_w = ImGui::CalcTextSize(status_txt).x + 14.0f;
+                        const float badge_x = ImGui::GetWindowContentRegionMax().x - badge_est_w;
+                        if (badge_x > ImGui::GetCursorPosX()) ImGui::SameLine(badge_x);
+                        else ImGui::SameLine();
+                        ImGui::SetCursorPosY(12.0f);
+                        hb::ui::draw_badge(status_txt, status_col, app.dark_theme);
+
+                        ImGui::Spacing();
+                        // Row 2: Description wrapped cleanly
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_Text));
+                        ImGui::TextWrapped("%s", entry.tagline.c_str());
+                        ImGui::PopStyleColor();
+
+                        // Row 3: Monospace path / hint anchored near bottom above buttons
+                        ImGui::SetCursorPosY(card_h - 64.0f);
+                        if (f.mono) ImGui::PushFont(f.mono);
+                        if (has_local) {
+                            ImGui::TextColored(hb::ui::muted_fg(app.dark_theme), "%s", local_exe.filename().string().c_str());
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", local_exe.string().c_str());
+                        } else {
+                            ImGui::TextDisabled("%s", entry.exe_name.c_str());
                         }
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Run Once (Zero-Trace)")) {
-                        app.job.start_run_once(entry, local_exe);
-                    }
-                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                        ImGui::SetTooltip("Copies to a temporary folder, runs in --portable mode, and deletes everything when closed.");
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Reveal")) {
-                        hb::ui::reveal_in_file_manager(local_exe);
-                    }
-                    ImGui::EndDisabled();
+                        if (f.mono) ImGui::PopFont();
 
-                    if (has_remote && !has_local) {
-                        ImGui::SameLine();
-                        ImGui::BeginDisabled(job_busy);
-                        if (ImGui::Button("Download (SHA-256)")) {
-                            app.job.start_download(entry, app.portable);
+                        // Row 4: Action buttons anchored at card bottom
+                        ImGui::SetCursorPosY(card_h - 40.0f);
+                        ImGui::BeginDisabled(!has_local || job_busy);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(app_accent.x, app_accent.y, app_accent.z, app.dark_theme ? 0.22f : 0.20f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(app_accent.x, app_accent.y, app_accent.z, app.dark_theme ? 0.38f : 0.34f));
+                        if (ImGui::Button("Launch", ImVec2(84.0f, 0.0f))) {
+                            std::string err;
+                            if (!hb::toolbox::launch_process(local_exe, app.portable ? "--portable" : "", false, &err)) {
+                                app.show_toast("Launch failed: " + err);
+                            }
+                        }
+                        ImGui::PopStyleColor(2);
+                        ImGui::SameLine(0.0f, 6.0f);
+                        if (ImGui::Button("Run Once")) {
+                            app.job.start_run_once(entry, local_exe);
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip("Copies to a temporary folder, runs in --portable mode, and deletes everything when closed.");
+                        }
+                        ImGui::SameLine(0.0f, 6.0f);
+                        if (ImGui::Button("Reveal")) {
+                            hb::ui::reveal_in_file_manager(local_exe);
                         }
                         ImGui::EndDisabled();
+
+                        if (has_remote && !has_local) {
+                            ImGui::SameLine(0.0f, 6.0f);
+                            ImGui::BeginDisabled(job_busy);
+                            if (ImGui::Button("Download")) {
+                                app.job.start_download(entry, app.portable);
+                            }
+                            ImGui::EndDisabled();
+                        }
+
+                        ImGui::EndChild();
+                        ImGui::PopStyleVar();
+                        hb::ui::draw_card_accent_bar(card_pos, ImVec2(card_pos.x + card_w, card_pos.y + card_h), app_accent, 3.0f);
+                        ImGui::PopID();
                     }
-                    ImGui::EndChild();
-                    ImGui::PopID();
-                    ImGui::Spacing();
+                    ImGui::EndTable();
                 }
+                ImGui::PopStyleVar();
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
 
             // ==================== TAB 2: QUICK RUN (NO INSTALL) ====================
             if (ImGui::BeginTabItem("Quick Run (No Install)")) {
-                ImGui::TextDisabled("Instant 1-time tools built directly into Toolbox — zero extra downloads, zero installs, 100%% offline.");
+                ImGui::TextDisabled("Instant 1-time tools built directly into Toolbox - zero extra downloads, zero installs, 100%% offline.");
                 ImGui::Spacing();
 
                 const float area_h = std::max(160.0f, ImGui::GetContentRegionAvail().y - status_h);
-                const float col_h = area_h * 0.48f;
+                const float col_h = std::max(160.0f, (area_h - 14.0f) * 0.5f);
 
                 if (ImGui::BeginTable("QuickGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
                     // --- Top Left: Quick Cleanup ---
@@ -797,10 +914,18 @@ int main(int argc, char** argv) {
         ImGui::End();
 
         ImGui::Render();
-        SDL_SetRenderDrawColor(renderer, 18, 22, 28, 255);
+        unsigned char cr = 17, cg = 18, cb = 21;
+        hb::ui::get_clear_rgb(app.dark_theme, cr, cg, cb);
+        SDL_SetRenderDrawColor(renderer, cr, cg, cb, 255);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
-        SDL_RenderPresent(renderer);
+
+        ++frame_counter;
+        if (!screenshot_path.empty() && frame_counter >= 5) {
+            hb::ui::save_renderer_png(renderer, screenshot_path);
+            running = false;
+        }
+        if (screenshot_path.empty()) SDL_RenderPresent(renderer);
     }
 
     ImGui_ImplSDLRenderer3_Shutdown();

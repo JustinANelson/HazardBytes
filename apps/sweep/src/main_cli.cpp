@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
                   << "  Protected: " << (hb::disk::is_protected_system_path(triage_path) ? "Yes" : "No") << '\n'
                   << "  Signature: " << hb::disk::signature_status_name(sig.status);
         if (!sig.signer.empty()) {
-            std::cout << " — " << sig.signer;
+            std::cout << " - " << sig.signer;
         }
         std::cout << '\n';
         if (!sig.detail.empty()) {

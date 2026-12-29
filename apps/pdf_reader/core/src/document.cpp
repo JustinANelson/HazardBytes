@@ -1,4 +1,5 @@
 #include "hb/pdf/document.hpp"
+#include "hb/image_io.hpp"
 
 #include "fpdf_annot.h"
 #include "fpdf_doc.h"
@@ -52,6 +53,8 @@ const char* markup_kind_name(MarkupKind kind) {
         case MarkupKind::Freehand: return "Ink";
         case MarkupKind::RevisionCloud: return "Cloud";
         case MarkupKind::MeasureLine: return "Measure";
+        case MarkupKind::AreaPolygon: return "Area";
+        case MarkupKind::CountPin: return "Count";
     }
     return "Markup";
 }
@@ -403,6 +406,68 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
             }
             break;
         }
+        case MarkupKind::AreaPolygon: {
+            if (m.points.size() < 3) break;
+            FPDF_PAGEOBJECT path = FPDFPageObj_CreateNewPath(m.points[0].first, m.points[0].second);
+            if (path != nullptr) {
+                for (std::size_t i = 1; i < m.points.size(); ++i) {
+                    FPDFPath_LineTo(path, m.points[i].first, m.points[i].second);
+                }
+                FPDFPath_Close(path);
+                FPDFPageObj_SetFillColor(path, r, g, b, 56);
+                FPDFPageObj_SetStrokeColor(path, r, g, b, a);
+                FPDFPageObj_SetStrokeWidth(path, m.stroke_width);
+                FPDFPath_SetDrawMode(path, FPDF_FILLMODE_WINDING, 1);
+                FPDFPage_InsertObject(page, path);
+            }
+            if (!m.text.empty()) {
+                float cx = 0.0f, cy = 0.0f;
+                for (const auto& [px, py] : m.points) { cx += px; cy += py; }
+                cx /= static_cast<float>(m.points.size());
+                cy /= static_cast<float>(m.points.size());
+                FPDF_PAGEOBJECT txt = FPDFPageObj_NewTextObj(doc, "Helvetica", std::max(10.0f, m.font_size));
+                if (txt != nullptr) {
+                    auto wtxt = utf8_to_utf16(m.text);
+                    FPDFText_SetText(txt, wtxt.data());
+                    FPDFPageObj_SetFillColor(txt, r, g, b, 255);
+                    FPDFPageObj_Transform(txt, 1.0, 0.0, 0.0, 1.0, cx - 28.0f, cy);
+                    FPDFPage_InsertObject(page, txt);
+                }
+            }
+            break;
+        }
+        case MarkupKind::CountPin: {
+            const float cx = (nr.left + nr.right) * 0.5f;
+            const float cy = (nr.bottom + nr.top) * 0.5f;
+            const float rad = std::max(9.0f, m.font_size * 0.72f);
+            constexpr float kPi = 3.14159265358979323846f;
+            constexpr int kSegs = 20;
+            FPDF_PAGEOBJECT circle = FPDFPageObj_CreateNewPath(cx + rad, cy);
+            if (circle != nullptr) {
+                for (int i = 1; i < kSegs; ++i) {
+                    const float ang = 2.0f * kPi * static_cast<float>(i) / static_cast<float>(kSegs);
+                    FPDFPath_LineTo(circle, cx + std::cos(ang) * rad, cy + std::sin(ang) * rad);
+                }
+                FPDFPath_Close(circle);
+                FPDFPageObj_SetFillColor(circle, r, g, b, 235);
+                FPDFPageObj_SetStrokeColor(circle, 255, 255, 255, 255);
+                FPDFPageObj_SetStrokeWidth(circle, 1.2f);
+                FPDFPath_SetDrawMode(circle, FPDF_FILLMODE_WINDING, 1);
+                FPDFPage_InsertObject(page, circle);
+            }
+            if (!m.text.empty()) {
+                const float fsz = std::max(8.5f, rad * 0.95f);
+                FPDF_PAGEOBJECT txt = FPDFPageObj_NewTextObj(doc, "Helvetica", fsz);
+                if (txt != nullptr) {
+                    auto wtxt = utf8_to_utf16(m.text);
+                    FPDFText_SetText(txt, wtxt.data());
+                    FPDFPageObj_SetFillColor(txt, 255, 255, 255, 255);
+                    FPDFPageObj_Transform(txt, 1.0, 0.0, 0.0, 1.0, cx - fsz * 0.35f * static_cast<float>(m.text.size()), cy - fsz * 0.32f);
+                    FPDFPage_InsertObject(page, txt);
+                }
+            }
+            break;
+        }
     }
 }
 
@@ -451,6 +516,9 @@ bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out
 
     doc_ = d;
     path_ = path;
+    std::error_code mt_ec;
+    loaded_mtime_ = std::filesystem::last_write_time(path, mt_ec);
+    has_loaded_mtime_ = !mt_ec;
     return true;
 }
 
@@ -461,6 +529,14 @@ void PdfDocument::close() {
     }
     file_bytes_.clear();
     path_.clear();
+    has_loaded_mtime_ = false;
+}
+
+bool PdfDocument::has_changed_on_disk() const {
+    if (doc_ == nullptr || path_.empty() || !has_loaded_mtime_) return false;
+    std::error_code ec;
+    const auto now_mt = std::filesystem::last_write_time(path_, ec);
+    return !ec && now_mt != loaded_mtime_;
 }
 
 int PdfDocument::page_count() const {
@@ -642,6 +718,97 @@ std::vector<SearchMatch> PdfDocument::search_text(std::string_view query_utf8,
     }
 
     return matches;
+}
+
+std::string PdfDocument::extract_text_in_rect(int page_index, PdfRect pdf_rect) const {
+    if (doc_ == nullptr || page_index < 0 || page_index >= page_count()) {
+        return {};
+    }
+    const PdfRect nr = pdf_rect.normalized();
+    if (nr.width() < 1.0f || nr.height() < 1.0f) {
+        return {};
+    }
+    FPDF_PAGE page = FPDF_LoadPage(static_cast<FPDF_DOCUMENT>(doc_), page_index);
+    if (page == nullptr) {
+        return {};
+    }
+    std::string result;
+    FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
+    if (tp != nullptr) {
+        const int needed = FPDFText_GetBoundedText(tp, nr.left, nr.top, nr.right, nr.bottom, nullptr, 0);
+        if (needed > 0) {
+            std::vector<unsigned short> buf(static_cast<std::size_t>(needed) + 1, 0);
+            const int written = FPDFText_GetBoundedText(tp, nr.left, nr.top, nr.right, nr.bottom, buf.data(), needed);
+            if (written > 0) {
+                result = utf16_to_utf8(buf.data(), static_cast<std::size_t>(written));
+            }
+        }
+        FPDFText_ClosePage(tp);
+    }
+    FPDF_ClosePage(page);
+    return result;
+}
+
+bool PdfDocument::export_page_png(int page_index,
+                                  float scale,
+                                  int rotation_steps,
+                                  const std::vector<MarkupItem>& markups,
+                                  const std::filesystem::path& out_png,
+                                  std::string* error_out) const {
+    if (doc_ == nullptr || file_bytes_.empty() || page_index < 0 || page_index >= page_count()) {
+        if (error_out != nullptr) *error_out = "No valid page open.";
+        return false;
+    }
+
+    // Apply markups on a clean scratch copy of the page and render directly to BGRA.
+    std::vector<std::uint8_t> scratch = file_bytes_;
+    FPDF_DOCUMENT tmp_doc = FPDF_LoadMemDocument(scratch.data(), static_cast<int>(scratch.size()), nullptr);
+    if (tmp_doc == nullptr) {
+        if (error_out != nullptr) *error_out = "Failed to load scratch document for PNG export.";
+        return false;
+    }
+
+    FPDF_PAGE page = FPDF_LoadPage(tmp_doc, page_index);
+    if (page == nullptr) {
+        FPDF_CloseDocument(tmp_doc);
+        if (error_out != nullptr) *error_out = "Failed to load page for PNG export.";
+        return false;
+    }
+
+    for (const auto& m : markups) {
+        if (m.page_index == page_index) {
+            apply_markup_to_page(tmp_doc, page, m);
+        }
+    }
+    FPDFPage_GenerateContent(page);
+
+    const int rot = ((rotation_steps % 4) + 4) % 4;
+    float pw = static_cast<float>(FPDF_GetPageWidthF(page));
+    float ph = static_cast<float>(FPDF_GetPageHeightF(page));
+    if (rot == 1 || rot == 3) std::swap(pw, ph);
+
+    float eff_scale = std::clamp(scale, 0.25f, 4.0f);
+    const float max_dim = 4096.0f;
+    if (pw * eff_scale > max_dim) eff_scale = max_dim / pw;
+    if (ph * eff_scale > max_dim) eff_scale = max_dim / ph;
+
+    const int bw = std::max(1, static_cast<int>(std::ceil(pw * eff_scale)));
+    const int bh = std::max(1, static_cast<int>(std::ceil(ph * eff_scale)));
+    std::vector<std::uint8_t> bgra(static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh) * 4u, 255);
+
+    FPDF_BITMAP bmp = FPDFBitmap_CreateEx(bw, bh, FPDFBitmap_BGRA, bgra.data(), bw * 4);
+    bool ok = false;
+    if (bmp != nullptr) {
+        FPDFBitmap_FillRect(bmp, 0, 0, bw, bh, 0xFFFFFFFFu);
+        FPDF_RenderPageBitmap(bmp, page, 0, 0, bw, bh, rot, FPDF_ANNOT);
+        FPDFBitmap_Destroy(bmp);
+        ok = hb::write_bgra_png(out_png, bw, bh, bgra.data());
+    }
+
+    FPDF_ClosePage(page);
+    FPDF_CloseDocument(tmp_doc);
+    if (!ok && error_out != nullptr) *error_out = "Failed writing PNG file.";
+    return ok;
 }
 
 bool PdfDocument::save_copy(const std::filesystem::path& out_path,
@@ -847,6 +1014,34 @@ std::vector<std::pair<float, float>> generate_revision_cloud_points(PdfRect rect
     return pts;
 }
 
+std::pair<float, float> compute_polygon_area_perimeter_pts(const std::vector<std::pair<float, float>>& pts) {
+    if (pts.size() < 2) return {0.0f, 0.0f};
+    double perim = 0.0;
+    double area2 = 0.0;
+    const std::size_t n = pts.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& a = pts[i];
+        const auto& b = pts[(i + 1) % n];
+        perim += std::hypot(static_cast<double>(b.first - a.first), static_cast<double>(b.second - a.second));
+        area2 += static_cast<double>(a.first) * static_cast<double>(b.second) -
+                 static_cast<double>(b.first) * static_cast<double>(a.second);
+    }
+    return {n >= 3 ? static_cast<float>(std::fabs(area2) * 0.5) : 0.0f, static_cast<float>(perim)};
+}
+
+std::string format_area_perimeter(float area_pts2, float perim_pts, float pts_per_unit, bool metric) {
+    if (pts_per_unit <= 0.0001f) return "0";
+    const float area = area_pts2 / (pts_per_unit * pts_per_unit);
+    const float perim = perim_pts / pts_per_unit;
+    char buf[96];
+    if (metric) {
+        std::snprintf(buf, sizeof(buf), "%.2f m2 (P: %.2f m)", area, perim);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.1f sq ft (P: %.1f ft)", area, perim);
+    }
+    return std::string(buf);
+}
+
 std::string format_measurement(float pdf_dist_pts, float pts_per_unit, bool metric) {
     if (pts_per_unit <= 0.0001f) {
         return "0";
@@ -996,6 +1191,58 @@ bool save_custom_bookmarks(const std::filesystem::path& pdf_path,
         }
         out << b.page_index << '\t' << safe_title << '\n';
     }
+    return static_cast<bool>(out);
+}
+
+static std::string pdf_csv_escape(std::string_view s) {
+    bool q = false;
+    for (char ch : s) if (ch == ',' || ch == '"' || ch == '\n' || ch == '\r') { q = true; break; }
+    if (!q) return std::string(s);
+    std::string out = "\"";
+    for (char ch : s) {
+        if (ch == '"') out.push_back('"');
+        out.push_back(ch);
+    }
+    out.push_back('"');
+    return out;
+}
+
+bool export_markups_csv(const std::vector<MarkupItem>& markups, const std::filesystem::path& out_path) {
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out << "ID,Page,Type,TextOrMeasurement,Author\n";
+    for (const auto& m : markups) {
+        out << m.id << ','
+            << (m.page_index + 1) << ','
+            << pdf_csv_escape(markup_kind_name(m.kind)) << ','
+            << pdf_csv_escape(m.text) << ','
+            << pdf_csv_escape(m.author) << '\n';
+    }
+    out.flush();
+    return static_cast<bool>(out);
+}
+
+bool export_markups_markdown(const std::vector<MarkupItem>& markups,
+                             std::string_view doc_name,
+                             const std::filesystem::path& out_path) {
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out << "# Markup Log: " << (doc_name.empty() ? "Document" : std::string(doc_name)) << "\n\n";
+    out << "| Page | Type | Note / Measurement |\n| ---: | :--- | :--- |\n";
+    int counts = 0;
+    for (const auto& m : markups) {
+        if (m.kind == MarkupKind::CountPin) ++counts;
+        std::string txt = m.text;
+        for (char& ch : txt) {
+            if (ch == '\r' || ch == '\n') ch = ' ';
+            else if (ch == '|') ch = '/';
+        }
+        out << "| " << (m.page_index + 1) << " | " << markup_kind_name(m.kind) << " | " << txt << " |\n";
+    }
+    if (counts > 0) {
+        out << "\nTotal Count Pins: " << counts << "\n";
+    }
+    out.flush();
     return static_cast<bool>(out);
 }
 

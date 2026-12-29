@@ -1,0 +1,15 @@
+add_library(hb_drop_core STATIC core/src/drop.cpp)
+target_include_directories(hb_drop_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/core/include)
+target_link_libraries(hb_drop_core PUBLIC hb_common)
+
+if(WIN32)
+    target_link_libraries(hb_drop_core PUBLIC ws2_32)
+    add_executable(hb_drop WIN32 src/main_gui.cpp)
+else()
+    add_executable(hb_drop src/main_gui.cpp)
+endif()
+target_link_libraries(hb_drop PRIVATE hb_drop_core hb_ui hb_common)
+
+add_executable(hb_drop_tests tests/drop_tests.cpp)
+target_link_libraries(hb_drop_tests PRIVATE hb_drop_core hb_common)
+add_test(NAME hb_drop_tests COMMAND hb_drop_tests)

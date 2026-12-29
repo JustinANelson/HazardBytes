@@ -14,6 +14,7 @@ constexpr std::uint16_t kFlagDir = 1u << 0;
 constexpr std::uint16_t kFlagReparse = 1u << 1;
 constexpr std::uint16_t kFlagAccessDenied = 1u << 2;
 constexpr std::uint16_t kFlagDeleted = 1u << 3;
+constexpr std::uint16_t kFlagCloudPlaceholder = 1u << 4;
 
 enum class ScanMethod : std::uint8_t {
     Win32Fast = 0,
@@ -37,6 +38,7 @@ struct Node {
     bool is_reparse() const noexcept { return (flags & kFlagReparse) != 0; }
     bool access_denied() const noexcept { return (flags & kFlagAccessDenied) != 0; }
     bool is_deleted() const noexcept { return (flags & kFlagDeleted) != 0; }
+    bool is_cloud_placeholder() const noexcept { return (flags & kFlagCloudPlaceholder) != 0; }
 };
 
 struct ScanTree {

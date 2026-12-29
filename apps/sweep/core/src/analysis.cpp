@@ -11,8 +11,26 @@
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#    define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
+#  endif
+#  ifndef FILE_ATTRIBUTE_RECALL_ON_OPEN
+#    define FILE_ATTRIBUTE_RECALL_ON_OPEN 0x00040000
+#  endif
+#  ifndef FILE_FLAG_OPEN_NO_RECALL
+#    define FILE_FLAG_OPEN_NO_RECALL 0x00100000
+#  endif
+#endif
 
 namespace hb::disk {
 namespace {
@@ -44,6 +62,52 @@ std::uint64_t fnv1a_update(std::uint64_t hash, const std::uint8_t* data, std::si
         hash *= 1099511628211ULL;
     }
     return hash;
+}
+
+bool is_cloud_placeholder_file(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+    return (attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS |
+                     FILE_ATTRIBUTE_RECALL_ON_OPEN |
+                     FILE_ATTRIBUTE_OFFLINE)) != 0;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+struct FileUniqueKey {
+    std::uint32_t vol = 0;
+    std::uint64_t idx = 0;
+    bool operator==(const FileUniqueKey& o) const noexcept { return vol == o.vol && idx == o.idx; }
+};
+
+struct FileUniqueKeyHash {
+    std::size_t operator()(const FileUniqueKey& k) const noexcept {
+        return std::hash<std::uint64_t>{}(k.idx ^ (static_cast<std::uint64_t>(k.vol) << 32));
+    }
+};
+
+bool get_file_unique_id(const std::filesystem::path& path, FileUniqueKey& out) {
+#ifdef _WIN32
+    HANDLE h = CreateFileW(path.c_str(), 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL ok = GetFileInformationByHandle(h, &info);
+    CloseHandle(h);
+    if (!ok) return false;
+    out.vol = info.dwVolumeSerialNumber;
+    out.idx = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    return true;
+#else
+    (void)path; (void)out;
+    return false;
+#endif
 }
 
 bool compute_partial_hash(const std::filesystem::path& path, std::uint64_t size, std::uint64_t& out_hash) {
@@ -284,18 +348,37 @@ std::vector<DuplicateGroup> find_duplicates_sync(const ScanTree& tree,
 
     std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> by_size;
     for (std::uint32_t id : files) {
+        if (tree.nodes[id].is_cloud_placeholder()) {
+            continue;
+        }
         const std::uint64_t sz = tree.nodes[id].size;
         if (sz >= min_size_bytes) {
             by_size[sz].push_back(id);
         }
     }
 
+    // Deduplicate NTFS hardlinks & skip OneDrive cloud-only placeholders before hashing.
     std::vector<std::pair<std::uint64_t, std::vector<std::uint32_t>>> size_buckets;
     std::uint64_t candidate_count = 0;
+    std::unordered_set<FileUniqueKey, FileUniqueKeyHash> seen_file_ids;
     for (auto& [sz, ids] : by_size) {
-        if (ids.size() >= 2) {
-            candidate_count += ids.size();
-            size_buckets.emplace_back(sz, std::move(ids));
+        if (ids.size() < 2) continue;
+        std::vector<std::uint32_t> unique_ids;
+        unique_ids.reserve(ids.size());
+        for (std::uint32_t id : ids) {
+            const auto p = path_from_utf8(tree.full_path(id));
+            if (is_cloud_placeholder_file(p)) continue;
+            FileUniqueKey key{};
+            if (get_file_unique_id(p, key)) {
+                if (!seen_file_ids.insert(key).second) {
+                    continue; // Hardlink to an already-seen physical file; not a duplicate copy.
+                }
+            }
+            unique_ids.push_back(id);
+        }
+        if (unique_ids.size() >= 2) {
+            candidate_count += unique_ids.size();
+            size_buckets.emplace_back(sz, std::move(unique_ids));
         }
     }
     if (progress != nullptr) progress->candidates.store(candidate_count, std::memory_order_relaxed);
@@ -447,6 +530,165 @@ void DuplicateScanner::clear() {
     progress_.reset();
     std::lock_guard<std::mutex> lock(result_mutex_);
     result_.clear();
+}
+
+bool save_dir_snapshot(const ScanTree& tree,
+                       const std::filesystem::path& out_path,
+                       std::uint64_t min_dir_bytes) {
+    if (tree.nodes.empty()) {
+        return false;
+    }
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return false;
+    }
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(tree.nodes.size()); ++i) {
+        const auto& n = tree.nodes[i];
+        if (!n.is_dir() || n.is_deleted() || n.size < min_dir_bytes) {
+            continue;
+        }
+        out << n.size << '\t' << tree.full_path(i) << '\n';
+    }
+    out.flush();
+    return static_cast<bool>(out);
+}
+
+std::vector<FolderGrowth> diff_with_snapshot(const ScanTree& current_tree,
+                                             const std::filesystem::path& old_snapshot_path,
+                                             std::size_t limit) {
+    std::ifstream in(old_snapshot_path, std::ios::binary);
+    if (!in || current_tree.nodes.empty()) {
+        return {};
+    }
+
+    std::unordered_map<std::string, std::uint64_t> old_sizes;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::size_t tab = line.find('\t');
+        if (tab == std::string::npos) continue;
+        try {
+            const std::uint64_t sz = std::stoull(line.substr(0, tab));
+            old_sizes[to_lower_ascii(line.substr(tab + 1))] = sz;
+        } catch (...) {
+            continue;
+        }
+    }
+
+    std::vector<FolderGrowth> out;
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(current_tree.nodes.size()); ++i) {
+        const auto& n = current_tree.nodes[i];
+        if (!n.is_dir() || n.is_deleted()) continue;
+        const std::string fp = current_tree.full_path(i);
+        const std::string key = to_lower_ascii(fp);
+        const auto it = old_sizes.find(key);
+        const std::uint64_t old_sz = (it != old_sizes.end()) ? it->second : 0;
+        const std::int64_t delta = static_cast<std::int64_t>(n.size) - static_cast<std::int64_t>(old_sz);
+        if (delta != 0 && (n.size >= 1024ULL * 1024ULL || old_sz >= 1024ULL * 1024ULL)) {
+            out.push_back(FolderGrowth{fp, delta, old_sz, n.size});
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const FolderGrowth& a, const FolderGrowth& b) {
+        if (a.delta_bytes != b.delta_bytes) return a.delta_bytes > b.delta_bytes;
+        return a.new_bytes > b.new_bytes;
+    });
+    if (out.size() > limit) out.resize(limit);
+    return out;
+}
+
+#ifdef _WIN32
+namespace {
+
+std::string reg_wide_to_utf8(const wchar_t* wstr) {
+    if (wstr == nullptr || *wstr == L'\0') return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), needed, nullptr, nullptr);
+    if (!out.empty() && out.back() == '\0') out.pop_back();
+    return out;
+}
+
+std::string read_reg_string(HKEY hKey, const wchar_t* value_name) {
+    wchar_t buf[1024]{};
+    DWORD bytes = sizeof(buf) - sizeof(wchar_t);
+    DWORD type = 0;
+    if (RegQueryValueExW(hKey, value_name, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &bytes) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        return reg_wide_to_utf8(buf);
+    }
+    return {};
+}
+
+DWORD read_reg_dword(HKEY hKey, const wchar_t* value_name) {
+    DWORD val = 0;
+    DWORD bytes = sizeof(val);
+    DWORD type = 0;
+    if (RegQueryValueExW(hKey, value_name, nullptr, &type, reinterpret_cast<LPBYTE>(&val), &bytes) == ERROR_SUCCESS &&
+        type == REG_DWORD) {
+        return val;
+    }
+    return 0;
+}
+
+void scan_uninstall_key(HKEY root, const wchar_t* subkey, std::set<std::string>& seen, std::vector<InstalledApp>& out) {
+    HKEY hRoot = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hRoot) != ERROR_SUCCESS) return;
+    DWORD idx = 0;
+    wchar_t child_name[512];
+    while (true) {
+        DWORD name_len = static_cast<DWORD>(std::size(child_name));
+        if (RegEnumKeyExW(hRoot, idx++, child_name, &name_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+            break;
+        }
+        HKEY hApp = nullptr;
+        if (RegOpenKeyExW(hRoot, child_name, 0, KEY_READ, &hApp) != ERROR_SUCCESS) continue;
+        if (read_reg_dword(hApp, L"SystemComponent") == 1) {
+            RegCloseKey(hApp);
+            continue;
+        }
+        std::string display_name = read_reg_string(hApp, L"DisplayName");
+        if (!display_name.empty()) {
+            InstalledApp app{};
+            app.name = std::move(display_name);
+            app.publisher = read_reg_string(hApp, L"Publisher");
+            app.version = read_reg_string(hApp, L"DisplayVersion");
+            app.install_date = read_reg_string(hApp, L"InstallDate");
+            app.install_location = read_reg_string(hApp, L"InstallLocation");
+            const DWORD size_kb = read_reg_dword(hApp, L"EstimatedSize");
+            app.estimated_bytes = static_cast<std::uint64_t>(size_kb) * 1024ULL;
+            if (app.install_date.size() == 8) {
+                app.install_date = app.install_date.substr(0, 4) + "-" +
+                                   app.install_date.substr(4, 2) + "-" +
+                                   app.install_date.substr(6, 2);
+            }
+            const std::string dedup_key = to_lower_ascii(app.name) + "|" + to_lower_ascii(app.version);
+            if (seen.insert(dedup_key).second) {
+                out.push_back(std::move(app));
+            }
+        }
+        RegCloseKey(hApp);
+    }
+    RegCloseKey(hRoot);
+}
+
+} // namespace
+#endif
+
+std::vector<InstalledApp> enumerate_installed_apps() {
+    std::vector<InstalledApp> out;
+#ifdef _WIN32
+    std::set<std::string> seen;
+    scan_uninstall_key(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", seen, out);
+    scan_uninstall_key(HKEY_LOCAL_MACHINE, L"Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", seen, out);
+    scan_uninstall_key(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", seen, out);
+    std::sort(out.begin(), out.end(), [](const InstalledApp& a, const InstalledApp& b) {
+        if (a.estimated_bytes != b.estimated_bytes) return a.estimated_bytes > b.estimated_bytes;
+        return a.name < b.name;
+    });
+#endif
+    return out;
 }
 
 std::string csv_escape(std::string_view s) {

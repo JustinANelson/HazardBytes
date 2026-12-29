@@ -217,6 +217,58 @@ int main() {
         CHECK(expanded.find('%') == std::string::npos);
         const auto startup_items = hb::disk::enumerate_startup_entries(false);
         (void)startup_items;
+
+        // 10. Snapshot save/diff & Installed Apps enumeration
+        hb::disk::ScanTree old_tree;
+        old_tree.root_path = "C:\\SnapTest";
+        auto r0 = old_tree.add_node(hb::disk::kInvalidNode, "SnapTest", true, 0);
+        auto d0 = old_tree.add_node(r0, "Logs", true, 0);
+        old_tree.add_node(d0, "a.log", false, 2ULL * 1024ULL * 1024ULL);
+        old_tree.finalize_totals_and_sort();
+
+        const auto snap_file = std::filesystem::temp_directory_path() / "hb_test_snap.hbsnap";
+        CHECK(hb::disk::save_dir_snapshot(old_tree, snap_file));
+
+        hb::disk::ScanTree new_tree;
+        new_tree.root_path = "C:\\SnapTest";
+        auto r1 = new_tree.add_node(hb::disk::kInvalidNode, "SnapTest", true, 0);
+        auto d1 = new_tree.add_node(r1, "Logs", true, 0);
+        new_tree.add_node(d1, "a.log", false, 6ULL * 1024ULL * 1024ULL);
+        new_tree.finalize_totals_and_sort();
+
+        const auto growth = hb::disk::diff_with_snapshot(new_tree, snap_file);
+        CHECK(!growth.empty());
+        CHECK(growth[0].delta_bytes == static_cast<std::int64_t>(4ULL * 1024ULL * 1024ULL));
+        std::error_code snap_ec;
+        std::filesystem::remove(snap_file, snap_ec);
+
+        const auto installed = hb::disk::enumerate_installed_apps();
+        (void)installed;
+
+        // 11. NTFS hardlink deduplication test (hardlink pair = 0 dupes; + copy = 2 items, not 3)
+        const auto hl_dir = std::filesystem::temp_directory_path() / "hb_hl_test";
+        std::filesystem::remove_all(hl_dir, snap_ec);
+        std::filesystem::create_directories(hl_dir, snap_ec);
+        const auto f_orig = hl_dir / "orig.bin";
+        const auto f_link = hl_dir / "link.bin";
+        const auto f_copy = hl_dir / "copy.bin";
+        {
+            std::ofstream out(f_orig, std::ios::binary);
+            out << std::string(4096, 'H');
+        }
+        std::filesystem::create_hard_link(f_orig, f_link, snap_ec);
+        if (!snap_ec) {
+            auto hl_only_tree = hb::disk::scan_sync(hl_dir.string());
+            auto hl_only_dups = hb::disk::find_duplicates_sync(hl_only_tree, 0, 1024);
+            CHECK(hl_only_dups.empty());
+
+            std::filesystem::copy_file(f_orig, f_copy, snap_ec);
+            auto hl_plus_copy = hb::disk::scan_sync(hl_dir.string());
+            auto dups = hb::disk::find_duplicates_sync(hl_plus_copy, 0, 1024);
+            CHECK(dups.size() == 1);
+            CHECK(dups[0].node_ids.size() == 2); // orig/link deduped + copy = 2, never 3
+        }
+        std::filesystem::remove_all(hl_dir, snap_ec);
 #endif
     }
 

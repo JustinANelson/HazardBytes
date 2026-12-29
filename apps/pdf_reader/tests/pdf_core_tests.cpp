@@ -4,6 +4,7 @@
 #include "fpdf_save.h"
 #include "fpdfview.h"
 
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -152,6 +153,9 @@ int main(int argc, char** argv) {
     CHECK(m1[0].page_index == 0);
     CHECK(!m1[0].boxes.empty());
 
+    const std::string extracted_txt = doc.extract_text_in_rect(0, hb::pdf::PdfRect{30.0f, 55.0f, 320.0f, 85.0f});
+    CHECK(extracted_txt.find("Foundation") != std::string::npos);
+
     const auto m2 = doc.search_text("E3.01");
     CHECK(!m2.empty());
     CHECK(m2[0].page_index == 1);
@@ -236,6 +240,11 @@ int main(int argc, char** argv) {
     const auto out_pdf = tmp / "sample_marked.pdf";
     CHECK(doc.save_copy(out_pdf, markups, &err));
 
+    const auto out_png = tmp / "sheet1.png";
+    CHECK(doc.export_page_png(0, 1.0f, 0, markups, out_png, &err));
+    CHECK(std::filesystem::exists(out_png, ec));
+    CHECK(std::filesystem::file_size(out_png, ec) > 1000);
+
     hb::pdf::PdfDocument reopened;
     CHECK(reopened.open(out_pdf, &err));
     CHECK(reopened.page_count() == 2);
@@ -284,6 +293,40 @@ int main(int argc, char** argv) {
     CHECK(loaded_bms.size() == 2);
     CHECK(loaded_bms[0].title == "A1.01 Foundation");
     CHECK(loaded_bms[1].page_index == 1);
+
+    // Area/Perimeter polygon takeoff & Count pins + CSV/Markdown markup export
+    {
+        const std::vector<std::pair<float, float>> sq = {{0, 0}, {180, 0}, {180, 180}, {0, 180}}; // 10ft x 10ft @ 18 pts/ft
+        const auto [area_pts2, perim_pts] = hb::pdf::compute_polygon_area_perimeter_pts(sq);
+        CHECK(std::fabs(area_pts2 - 32400.0f) < 1.0f);
+        CHECK(std::fabs(perim_pts - 720.0f) < 1.0f);
+        CHECK(hb::pdf::format_area_perimeter(area_pts2, perim_pts, 18.0f, false) == "100.0 sq ft (P: 40.0 ft)");
+        CHECK(hb::pdf::format_area_perimeter(10000.0f, 400.0f, 10.0f, true) == "100.00 m2 (P: 40.00 m)");
+
+        hb::pdf::MarkupItem area_m{};
+        area_m.id = 9;
+        area_m.page_index = 0;
+        area_m.kind = hb::pdf::MarkupKind::AreaPolygon;
+        area_m.points = sq;
+        area_m.text = hb::pdf::format_area_perimeter(area_pts2, perim_pts, 18.0f, false);
+        markups.push_back(area_m);
+
+        hb::pdf::MarkupItem pin{};
+        pin.id = 10;
+        pin.page_index = 0;
+        pin.kind = hb::pdf::MarkupKind::CountPin;
+        pin.rect = hb::pdf::PdfRect{100, 100, 120, 120};
+        pin.text = "1";
+        markups.push_back(pin);
+
+        const auto csv_out = tmp / "markups.csv";
+        const auto md_out = tmp / "markups.md";
+        CHECK(hb::pdf::export_markups_csv(markups, csv_out));
+        CHECK(hb::pdf::export_markups_markdown(markups, "sample.pdf", md_out));
+        CHECK(std::filesystem::file_size(csv_out, ec) > 40);
+        CHECK(std::filesystem::file_size(md_out, ec) > 40);
+        CHECK(!doc.has_changed_on_disk());
+    }
 
     doc.close();
     reopened.close();

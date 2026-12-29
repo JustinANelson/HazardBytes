@@ -1,5 +1,6 @@
 #include "hb/pdf/document.hpp"
 #include "hb/portable.hpp"
+#include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
 #include "hb/version.hpp"
 
@@ -114,6 +115,9 @@ enum class ToolMode : int {
     Freehand = 10,
     Measure = 11,
     Calibrate = 12,
+    CopyText = 13,
+    Area = 14,
+    Count = 15,
 };
 
 struct ColorSwatch {
@@ -134,6 +138,7 @@ struct PdfAppState {
     bool portable = false;
     bool dark_theme = true;
     hb::pdf::PdfDocument doc;
+    hb::pdf::PdfDocument compare_doc; // optional external Rev A/B comparison PDF
 
     int current_page = 0;
     int page_jump_input = 1;
@@ -222,6 +227,7 @@ struct PdfAppState {
     bool show_sidebar = true;
     int force_side_tab = -1;
     char bookmark_title_buf[128]{};
+    char markup_filter_buf[128]{};
     std::vector<hb::pdf::BookmarkItem> outline_bookmarks;
     std::vector<hb::pdf::BookmarkItem> custom_bookmarks;
 
@@ -230,8 +236,18 @@ struct PdfAppState {
     std::vector<hb::pdf::SearchMatch> search_matches;
     int active_match_idx = -1;
 
+    // Area polygon takeoff draft & on-disk reload watch
+    std::vector<std::pair<float, float>> area_draft_pts;
+    int next_count_num = 1;
+    double next_mtime_check_sec = 0.0;
+    bool disk_changed_banner = false;
+
     PendingPathPick open_pick;
     PendingPathPick save_pick;
+    PendingPathPick compare_pick;
+    PendingPathPick export_png_pick;
+    PendingPathPick export_csv_pick;
+    PendingPathPick export_md_pick;
     PendingPathPick extract_save_pick;
     PendingPathPick merge_open_pick;
     PendingPathPick merge_save_pick;
@@ -288,6 +304,9 @@ struct PdfAppState {
         clear_caches();
         clear_stamp_textures();
         markups.clear();
+        area_draft_pts.clear();
+        next_count_num = 1;
+        disk_changed_banner = false;
         selected_markup_id = 0;
         unsaved_changes = false;
         current_page = 0;
@@ -327,7 +346,7 @@ struct PdfAppState {
 
     void paste_clipboard_at(float pdf_x, float pdf_y) {
         if (clip_bitmap.empty() || !doc.is_open()) {
-            show_toast("Nothing copied yet — use Copy Section first.");
+            show_toast("Nothing copied yet - use Copy Section first.");
             return;
         }
         hb::pdf::MarkupItem item{};
@@ -478,6 +497,49 @@ void draw_markup_on_canvas(PdfAppState& app,
             }
             break;
         }
+        case hb::pdf::MarkupKind::AreaPolygon: {
+            if (m.points.size() >= 3) {
+                std::vector<ImVec2> spts;
+                spts.reserve(m.points.size());
+                float cx = 0.0f, cy = 0.0f;
+                for (const auto& [px, py] : m.points) {
+                    const ImVec2 sp = pdf_to_screen(px, py, pw, ph, page_origin, zoom, rot);
+                    spts.push_back(sp);
+                    cx += sp.x;
+                    cy += sp.y;
+                }
+                cx /= static_cast<float>(spts.size());
+                cy /= static_cast<float>(spts.size());
+                dl->AddConvexPolyFilled(spts.data(), static_cast<int>(spts.size()),
+                                        rgba_to_imu32(m.color_rgba, 48, true));
+                dl->AddPolyline(spts.data(), static_cast<int>(spts.size()), col, ImDrawFlags_Closed, sw);
+                if (!m.text.empty()) {
+                    ImFont* font = ImGui::GetFont();
+                    const float fsz = std::max(11.0f, m.font_size * zoom);
+                    const ImVec2 tsz = font->CalcTextSizeA(fsz, 1000.0f, 0.0f, m.text.c_str());
+                    const ImVec2 tpos(cx - tsz.x * 0.5f, cy - tsz.y * 0.5f);
+                    dl->AddRectFilled(ImVec2(tpos.x - 4, tpos.y - 2),
+                                      ImVec2(tpos.x + tsz.x + 4, tpos.y + tsz.y + 2),
+                                      IM_COL32(255, 255, 255, 232), 2.0f);
+                    dl->AddText(font, fsz, tpos, col, m.text.c_str());
+                }
+            }
+            break;
+        }
+        case hb::pdf::MarkupKind::CountPin: {
+            const ImVec2 c((mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f);
+            const float rad = std::max(10.0f, 11.0f * zoom);
+            dl->AddCircleFilled(c, rad, col, 20);
+            dl->AddCircle(c, rad, IM_COL32(255, 255, 255, 235), 20, 1.5f);
+            if (!m.text.empty()) {
+                ImFont* font = ImGui::GetFont();
+                const float fsz = std::max(10.0f, rad * 0.95f);
+                const ImVec2 tsz = font->CalcTextSizeA(fsz, 100.0f, 0.0f, m.text.c_str());
+                dl->AddText(font, fsz, ImVec2(c.x - tsz.x * 0.5f, c.y - tsz.y * 0.5f),
+                            IM_COL32(255, 255, 255, 255), m.text.c_str());
+            }
+            break;
+        }
     }
 
     if (selected && (m.kind == hb::pdf::MarkupKind::StampPaste ||
@@ -506,6 +568,7 @@ int main(int argc, char** argv) {
         if (argv[i] == nullptr) continue;
         const std::string_view arg(argv[i]);
         if (arg == "--portable") continue;
+        if (arg == "--light") { app.dark_theme = false; continue; }
         if (arg == "--demo-verify") { demo_verify = true; continue; }
         if (arg == "--split") { start_split = true; continue; }
         if (arg == "--diff") { start_diff = true; continue; }
@@ -521,6 +584,10 @@ int main(int argc, char** argv) {
     const auto wake_evt = static_cast<SDL_EventType>(SDL_RegisterEvents(1));
     app.open_pick.wake_event = wake_evt;
     app.save_pick.wake_event = wake_evt;
+    app.compare_pick.wake_event = wake_evt;
+    app.export_png_pick.wake_event = wake_evt;
+    app.export_csv_pick.wake_event = wake_evt;
+    app.export_md_pick.wake_event = wake_evt;
     app.extract_save_pick.wake_event = wake_evt;
     app.merge_open_pick.wake_event = wake_evt;
     app.merge_save_pick.wake_event = wake_evt;
@@ -534,6 +601,7 @@ int main(int argc, char** argv) {
         SDL_Quit();
         return 1;
     }
+    SDL_SetWindowMinimumSize(window, 1024, 680);
     SDL_Renderer* renderer = SDL_CreateRenderer(window, screenshot_path.empty() ? nullptr : "software");
     if (renderer == nullptr) renderer = SDL_CreateRenderer(window, nullptr);
     if (renderer == nullptr) {
@@ -549,8 +617,8 @@ int main(int argc, char** argv) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr;
 
-    hb::ui::load_system_font(15.0f);
-    hb::ui::apply_theme(app.dark_theme);
+    hb::ui::load_system_fonts(15.0f);
+    hb::ui::apply_theme(app.dark_theme, hb::ui::kAccentPdf);
 
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
@@ -615,6 +683,27 @@ int main(int argc, char** argv) {
         note.color_rgba = 0xEAB308FFu;
         note.text = "RFI-04: Confirm rebar lap length with SE";
         app.markups.push_back(note);
+
+        hb::pdf::MarkupItem area{};
+        area.id = app.next_markup_id++;
+        area.page_index = 0;
+        area.kind = hb::pdf::MarkupKind::AreaPolygon;
+        area.points = {{60.0f, 430.0f}, {220.0f, 430.0f}, {220.0f, 540.0f}, {60.0f, 540.0f}};
+        area.color_rgba = 0x16A34AFFu;
+        area.stroke_width = 1.8f;
+        area.font_size = 11.0f;
+        const auto [a_pts2, p_pts] = hb::pdf::compute_polygon_area_perimeter_pts(area.points);
+        area.text = hb::pdf::format_area_perimeter(a_pts2, p_pts, app.pts_per_unit, app.measure_metric);
+        app.markups.push_back(area);
+
+        hb::pdf::MarkupItem pin{};
+        pin.id = app.next_markup_id++;
+        pin.page_index = 0;
+        pin.kind = hb::pdf::MarkupKind::CountPin;
+        pin.rect = hb::pdf::PdfRect{188.0f, 438.0f, 210.0f, 460.0f};
+        pin.color_rgba = 0xE11D48FFu;
+        pin.text = std::to_string(app.next_count_num++);
+        app.markups.push_back(pin);
         app.unsaved_changes = true;
     }
 
@@ -660,6 +749,40 @@ int main(int argc, char** argv) {
             if (err.empty()) app.unsaved_changes = false;
             needs_redraw = true;
         }
+        if (std::string cp = take_pick(app.compare_pick); !cp.empty()) {
+            std::string err;
+            if (app.compare_doc.open(fs_path_from_utf8(cp), &err)) {
+                app.clear_caches();
+                app.pinned_page = std::min(app.current_page, std::max(0, app.compare_doc.page_count() - 1));
+                app.diff_overlay = true;
+                app.split_view = false;
+                app.request_fit_page = true;
+                app.show_toast("Comparing against: " + fs_path_from_utf8(cp).filename().string());
+            } else {
+                app.show_toast("Compare open failed: " + err);
+            }
+            needs_redraw = true;
+        }
+        if (std::string png_p = take_pick(app.export_png_pick); !png_p.empty() && app.doc.is_open()) {
+            std::string err;
+            app.show_toast(app.doc.export_page_png(app.current_page, std::max(1.5f, app.zoom),
+                                                   app.rotation, app.markups, fs_path_from_utf8(png_p), &err)
+                               ? ("Exported PNG: " + png_p)
+                               : ("PNG export failed: " + err));
+            needs_redraw = true;
+        }
+        if (std::string csv_p = take_pick(app.export_csv_pick); !csv_p.empty()) {
+            app.show_toast(hb::pdf::export_markups_csv(app.markups, fs_path_from_utf8(csv_p))
+                               ? ("Exported markups CSV: " + csv_p)
+                               : "Markup CSV export failed.");
+            needs_redraw = true;
+        }
+        if (std::string md_p = take_pick(app.export_md_pick); !md_p.empty()) {
+            app.show_toast(hb::pdf::export_markups_markdown(app.markups, app.doc.path().filename().string(), fs_path_from_utf8(md_p))
+                               ? ("Exported markups MD: " + md_p)
+                               : "Markup Markdown export failed.");
+            needs_redraw = true;
+        }
         if (std::string ep = take_pick(app.extract_save_pick); !ep.empty() && app.doc.is_open()) {
             std::string err;
             app.show_toast(app.doc.extract_pages(app.extract_range_buf, fs_path_from_utf8(ep), &err)
@@ -701,6 +824,36 @@ int main(int argc, char** argv) {
             } else if (ImGui::IsKeyPressed(ImGuiKey_PageUp)) {
                 app.go_to_page(app.current_page - 1);
                 needs_redraw = true;
+            } else if ((ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) &&
+                       app.tool == ToolMode::Area && app.area_draft_pts.size() >= 3) {
+                hb::pdf::MarkupItem item{};
+                item.id = app.next_markup_id++;
+                item.page_index = app.current_page;
+                item.kind = hb::pdf::MarkupKind::AreaPolygon;
+                item.points = app.area_draft_pts;
+                item.color_rgba = kPalette[app.color_idx].rgba;
+                item.stroke_width = app.stroke_width;
+                item.font_size = app.font_size;
+                const auto [ap, pp] = hb::pdf::compute_polygon_area_perimeter_pts(item.points);
+                item.text = hb::pdf::format_area_perimeter(ap, pp, app.pts_per_unit, app.measure_metric);
+                app.markups.push_back(std::move(item));
+                app.selected_markup_id = app.markups.back().id;
+                app.area_draft_pts.clear();
+                app.unsaved_changes = true;
+                needs_redraw = true;
+            } else if (ImGui::IsKeyPressed(ImGuiKey_Escape) && !app.area_draft_pts.empty()) {
+                app.area_draft_pts.clear();
+                needs_redraw = true;
+            }
+        }
+
+        // Poll for on-disk file changes every ~1.5s without locking the PDF
+        if (app.doc.is_open() && ImGui::GetTime() >= app.next_mtime_check_sec) {
+            app.next_mtime_check_sec = ImGui::GetTime() + 1.5;
+            const bool chg = app.doc.has_changed_on_disk();
+            if (chg != app.disk_changed_banner) {
+                app.disk_changed_banner = chg;
+                needs_redraw = true;
             }
         }
 
@@ -718,7 +871,16 @@ int main(int argc, char** argv) {
         ImGui::Begin("HazardBytesPdfRoot", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
-                         ImGuiWindowFlags_NoBringToFrontOnFocus);
+                         ImGuiWindowFlags_NoBringToFrontOnFocus |
+                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+        // --- Brand Header ---
+        {
+            const std::string sub = app.doc.is_open()
+                                        ? (app.doc.path().filename().string() + (app.unsaved_changes ? "  [Unsaved]" : ""))
+                                        : (std::string("v") + hb::kVersion + "  -  Construction-Doc Viewer & Markup");
+            hb::ui::draw_brand_header("PDF", sub.c_str(), hb::ui::kAccentPdf, app.portable, app.dark_theme);
+        }
 
         // --- Row 1: File, Navigation, Pin/Split/Diff & Pages ---
         {
@@ -736,8 +898,32 @@ int main(int argc, char** argv) {
             ImGui::SameLine(0.0f, 4.0f);
             if (ImGui::Button("Pages")) app.open_pages_modal = true;
             ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::Button("PNG")) {
+                static constexpr SDL_DialogFileFilter kPngFilter[] = {{"PNG image", "png"}, {"All files", "*"}};
+                std::string def = app.doc.path().stem().string() + "_p" + std::to_string(app.current_page + 1) + ".png";
+                SDL_ShowSaveFileDialog(on_path_picked, &app.export_png_pick, window, kPngFilter, 2, def.c_str());
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Export current sheet with markups as PNG");
+            ImGui::SameLine(0.0f, 4.0f);
+            if (app.compare_doc.is_open()) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.24f, 0.62f, 1.0f));
+                if (ImGui::Button("Close Cmp")) {
+                    app.compare_doc.close();
+                    app.clear_caches();
+                    app.pinned_page = -1;
+                    app.diff_overlay = app.split_view = false;
+                }
+                ImGui::PopStyleColor();
+            } else {
+                if (ImGui::Button("Compare...")) {
+                    static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
+                    SDL_ShowOpenFileDialog(on_path_picked, &app.compare_pick, window, kPdfFilter, 2, nullptr, false);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open an external Rev A/B PDF for Red/Blue Diff");
+            }
+            hb::ui::same_line_wrap(76.0f, 4.0f);
             if (ImGui::Button(app.show_sidebar ? "Panel" : "Show Panel")) app.show_sidebar = !app.show_sidebar;
-            ImGui::SameLine(0.0f, 8.0f);
+            hb::ui::same_line_wrap(160.0f, 8.0f);
             if (ImGui::Button("<")) app.go_to_page(app.current_page - 1);
             ImGui::SameLine(0.0f, 3.0f);
             ImGui::SetNextItemWidth(44.0f);
@@ -751,6 +937,7 @@ int main(int argc, char** argv) {
             ImGui::SameLine(0.0f, 6.0f);
 
             // Pin / Freeze / Flip / Split / Diff controls
+            hb::ui::same_line_wrap(210.0f, 6.0f);
             if (app.pinned_page < 0) {
                 if (ImGui::Button("Pin Page")) {
                     app.pinned_page = app.current_page;
@@ -758,7 +945,7 @@ int main(int argc, char** argv) {
                     app.pinned_pan_x = app.pan_x;
                     app.pinned_pan_y = app.pan_y;
                     app.show_toast("Pinned Page " + std::to_string(app.pinned_page + 1) +
-                                   " — navigate to another page to Flip, Split, or Diff.");
+                                   " - navigate to another page to Flip, Split, or Diff.");
                 }
             } else {
                 char pin_lbl[32];
@@ -774,13 +961,16 @@ int main(int argc, char** argv) {
                 if (ImGui::Button("Flip")) app.flip_with_pinned();
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Quickly swap active and pinned pages (Tab key)");
                 ImGui::SameLine(0.0f, 4.0f);
-                if (app.split_view) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.46f, 0.86f, 1.0f));
+                if (app.split_view) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
+                }
                 if (ImGui::Button("Split")) {
                     app.split_view = !app.split_view;
                     if (app.split_view) app.diff_overlay = false;
                     app.request_fit_page = true;
                 }
-                if (app.split_view) ImGui::PopStyleColor();
+                if (app.split_view) ImGui::PopStyleColor(2);
                 ImGui::SameLine(0.0f, 4.0f);
                 if (app.diff_overlay) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.22f, 0.26f, 1.0f));
                 if (ImGui::Button("Diff")) {
@@ -792,7 +982,7 @@ int main(int argc, char** argv) {
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Red = Pinned sheet only · Blue = Active sheet only");
             }
 
-            ImGui::SameLine(0.0f, 8.0f);
+            hb::ui::same_line_wrap(180.0f, 8.0f);
             if (ImGui::Button("Rot")) { app.rotation = (app.rotation + 1) % 4; app.request_fit_page = true; }
             ImGui::SameLine(0.0f, 3.0f);
             if (ImGui::Button("-")) app.zoom = std::clamp(app.zoom * 0.8f, 0.1f, 6.0f);
@@ -802,23 +992,29 @@ int main(int argc, char** argv) {
             if (ImGui::Button("+")) app.zoom = std::clamp(app.zoom * 1.25f, 0.1f, 6.0f);
             ImGui::SameLine(0.0f, 3.0f);
             if (ImGui::Button("Fit")) app.request_fit_page = true;
-            ImGui::EndDisabled();
-
-            const float right_w = app.portable ? 118.0f : 48.0f;
-            const float cx = ImGui::GetWindowContentRegionMax().x - right_w;
-            if (cx > ImGui::GetCursorPosX()) ImGui::SameLine(cx);
-            else ImGui::SameLine();
-            if (app.portable) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.36f, 0.48f, 0.70f));
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.90f, 1.0f, 1.0f));
-                ImGui::SmallButton("Portable");
+            if (app.disk_changed_banner) {
+                hb::ui::same_line_wrap(90.0f, 8.0f);
+                ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
+                if (ImGui::Button("Reload")) {
+                    const auto p = app.doc.path();
+                    const int keep_pg = app.current_page;
+                    const float keep_z = app.zoom;
+                    const float keep_px = app.pan_x, keep_py = app.pan_y;
+                    const auto keep_m = app.markups;
+                    if (app.open_file(p)) {
+                        app.go_to_page(keep_pg);
+                        app.zoom = keep_z;
+                        app.pan_x = keep_px;
+                        app.pan_y = keep_py;
+                        app.request_fit_page = false;
+                        app.markups = keep_m;
+                    }
+                }
                 ImGui::PopStyleColor(2);
-                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("File changed on disk - reload while keeping page/zoom/markups");
             }
-            if (ImGui::SmallButton(app.dark_theme ? "Light" : "Dark")) {
-                app.dark_theme = !app.dark_theme;
-                hb::ui::apply_theme(app.dark_theme);
-            }
+            ImGui::EndDisabled();
         }
 
         // --- Row 2: Construction Markup Toolbar ---
@@ -826,32 +1022,61 @@ int main(int argc, char** argv) {
             auto tool_btn = [&](const char* label, ToolMode m, const char* tip) {
                 const bool active = (app.tool == m);
                 if (active) {
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.46f, 0.86f, 1.0f));
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kAccentPdf);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.08f, 0.12f, 1.0f));
                 }
                 if (ImGui::SmallButton(label)) app.tool = m;
                 if (active) ImGui::PopStyleColor(2);
                 if (ImGui::IsItemHovered() && tip != nullptr) ImGui::SetTooltip("%s", tip);
-                ImGui::SameLine(0.0f, 3.0f);
+                hb::ui::same_line_wrap(56.0f, 3.0f);
             };
 
             tool_btn("Pan", ToolMode::Pan, "Drag to pan");
             tool_btn("Select", ToolMode::Select, "Select, move, or resize pasted sections & markups");
             tool_btn("Copy", ToolMode::CopySection, "Drag box to copy a high-DPI section snapshot");
+            tool_btn("Copy Txt", ToolMode::CopyText, "Drag box to copy selectable text to clipboard");
             ImGui::BeginDisabled(app.clip_bitmap.empty());
             tool_btn(app.clip_bitmap.empty() ? "Paste" : "Paste *", ToolMode::PasteSection,
                      "Click on any page (or Ctrl+V) to paste copied section");
             ImGui::EndDisabled();
             tool_btn("Text", ToolMode::AddText, "Add editable text box");
             tool_btn("Comment", ToolMode::Comment, "Drop sticky-note comment");
+            if (ImGui::SmallButton("Stamp")) ImGui::OpenPopup("QuickStampsPopup");
+            if (ImGui::BeginPopup("QuickStampsPopup")) {
+                static constexpr const char* kStamps[] = {
+                    "FIELD VERIFIED", "REVISED", "FOR REVIEW", "APPROVED", "DO NOT SCALE"
+                };
+                for (const char* s : kStamps) {
+                    if (ImGui::MenuItem(s) && app.doc.is_open()) {
+                        hb::pdf::MarkupItem st{};
+                        st.id = app.next_markup_id++;
+                        st.page_index = app.current_page;
+                        st.kind = hb::pdf::MarkupKind::TextBox;
+                        st.rect = hb::pdf::PdfRect{app.page_w_pts * 0.35f, app.page_h_pts * 0.72f,
+                                                   app.page_w_pts * 0.65f, app.page_h_pts * 0.78f};
+                        st.color_rgba = kPalette[app.color_idx].rgba;
+                        st.font_size = 18.0f;
+                        st.text = s;
+                        app.markups.push_back(std::move(st));
+                        app.selected_markup_id = app.markups.back().id;
+                        app.unsaved_changes = true;
+                        app.show_toast(std::string("Placed stamp: ") + s);
+                    }
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::SameLine(0.0f, 3.0f);
             tool_btn("Highlight", ToolMode::Highlight, "Drag translucent highlight");
             tool_btn("Box", ToolMode::Box, "Draw redline box");
             tool_btn("Cloud", ToolMode::Cloud, "Draw scalloped revision cloud");
             tool_btn("Arrow", ToolMode::Arrow, "Draw callout arrow");
             tool_btn("Ink", ToolMode::Freehand, "Freehand redline pen");
             tool_btn("Measure", ToolMode::Measure, "Drag between two points to measure");
+            tool_btn("Area", ToolMode::Area, "Click polygon vertices, right-click or Enter to finish Area/Perimeter");
+            tool_btn("Count", ToolMode::Count, "Click to drop numbered takeoff count pins (#1, #2...)");
             tool_btn("Calibrate", ToolMode::Calibrate, "Drag across a known dimension to calibrate scale");
 
+            hb::ui::same_line_wrap(120.0f, 5.0f);
             ImGui::TextDisabled("|");
             ImGui::SameLine(0.0f, 5.0f);
             for (int ci = 0; ci < static_cast<int>(std::size(kPalette)); ++ci) {
@@ -869,6 +1094,7 @@ int main(int argc, char** argv) {
                 ImGui::SameLine(0.0f, 2.0f);
             }
 
+            hb::ui::same_line_wrap(190.0f, 5.0f);
             ImGui::TextDisabled("|");
             ImGui::SameLine(0.0f, 5.0f);
             ImGui::SetNextItemWidth(96.0f); // widened so thumb never overlaps label text
@@ -954,7 +1180,7 @@ int main(int argc, char** argv) {
 
                 if (ImGui::BeginTabItem("Search", nullptr, app.force_side_tab == 1 ? ImGuiTabItemFlags_SetSelected : 0)) {
                     if (app.force_side_tab == 1) app.force_side_tab = -1;
-                    ImGui::SetNextItemWidth(-56.0f);
+                    ImGui::SetNextItemWidth(-64.0f);
                     const bool enter = ImGui::InputTextWithHint(
                         "##find", "Search text...", app.search_buf, sizeof(app.search_buf),
                         ImGuiInputTextFlags_EnterReturnsTrue);
@@ -1002,15 +1228,50 @@ int main(int argc, char** argv) {
 
                 if (ImGui::BeginTabItem("Markups", nullptr, app.force_side_tab == 2 ? ImGuiTabItemFlags_SetSelected : 0)) {
                     if (app.force_side_tab == 2) app.force_side_tab = -1;
+                    ImGui::SetNextItemWidth(-1.0f);
+                    ImGui::InputTextWithHint("##mk_filter", "Filter markups...", app.markup_filter_buf, sizeof(app.markup_filter_buf));
+                    ImGui::BeginDisabled(app.markups.empty());
+                    if (ImGui::SmallButton("Export CSV")) {
+                        static constexpr SDL_DialogFileFilter kCsv[] = {{"CSV files", "csv"}, {"All files", "*"}};
+                        std::string def = (app.doc.is_open() ? app.doc.path().stem().string() : std::string("doc")) + "_markups.csv";
+                        SDL_ShowSaveFileDialog(on_path_picked, &app.export_csv_pick, window, kCsv, 2, def.c_str());
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::SmallButton("Export MD")) {
+                        static constexpr SDL_DialogFileFilter kMd[] = {{"Markdown", "md"}, {"All files", "*"}};
+                        std::string def = (app.doc.is_open() ? app.doc.path().stem().string() : std::string("doc")) + "_markups.md";
+                        SDL_ShowSaveFileDialog(on_path_picked, &app.export_md_pick, window, kMd, 2, def.c_str());
+                    }
+                    ImGui::EndDisabled();
+
+                    int count_total = 0;
+                    for (const auto& m : app.markups) if (m.kind == hb::pdf::MarkupKind::CountPin) ++count_total;
+                    if (count_total > 0) {
+                        ImGui::SameLine(0.0f, 8.0f);
+                        ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme), "Pins: %d", count_total);
+                    }
+                    ImGui::Separator();
+
+                    auto icase_contains = [](std::string_view hay, std::string_view ndl) {
+                        if (ndl.empty()) return true;
+                        auto it = std::search(hay.begin(), hay.end(), ndl.begin(), ndl.end(),
+                                              [](char a, char b) {
+                                                  return std::tolower(static_cast<unsigned char>(a)) ==
+                                                         std::tolower(static_cast<unsigned char>(b));
+                                              });
+                        return it != hay.end();
+                    };
+
                     if (app.markups.empty()) {
                         ImGui::TextDisabled("No markups yet.");
                     } else {
                         for (const auto& m : app.markups) {
-                            ImGui::PushID(static_cast<int>(m.id));
-                            char lbl[200];
+                            char lbl[220];
                             const std::string preview = m.text.empty() ? std::string() : (" - " + m.text);
                             std::snprintf(lbl, sizeof(lbl), "P.%d [%s]%s",
                                           m.page_index + 1, hb::pdf::markup_kind_name(m.kind), preview.c_str());
+                            if (!icase_contains(lbl, app.markup_filter_buf)) continue;
+                            ImGui::PushID(static_cast<int>(m.id));
                             if (ImGui::Selectable(lbl, m.id == app.selected_markup_id)) {
                                 app.go_to_page(m.page_index);
                                 app.selected_markup_id = m.id;
@@ -1045,17 +1306,26 @@ int main(int argc, char** argv) {
         const bool show_diff = app.doc.is_open() && app.diff_overlay && app.pinned_page >= 0;
         const float active_pane_w = show_split ? (area_w * 0.5f - 4.0f) : area_w;
 
-        // Left Split Pane: Pinned / Frozen Reference Sheet
+        // Left Split Pane: Pinned / External Compare Sheet
+        const hb::pdf::PdfDocument& ref_doc = app.compare_doc.is_open() ? app.compare_doc : app.doc;
+        const int ref_page = app.compare_doc.is_open()
+                                 ? std::min(app.current_page, std::max(0, app.compare_doc.page_count() - 1))
+                                 : app.pinned_page;
         if (show_split) {
             ImGui::BeginChild("PinnedPane", ImVec2(active_pane_w, body_h), true,
                               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-            ImGui::TextColored(ImVec4(0.98f, 0.72f, 0.25f, 1.0f), "PINNED: Page %d", app.pinned_page + 1);
+            if (app.compare_doc.is_open()) {
+                ImGui::TextColored(ImVec4(0.95f, 0.56f, 0.98f, 1.0f), "COMPARE: %s P.%d",
+                                   app.compare_doc.path().filename().string().c_str(), ref_page + 1);
+            } else {
+                ImGui::TextColored(ImVec4(0.98f, 0.72f, 0.25f, 1.0f), "PINNED: Page %d", ref_page + 1);
+            }
             ImGui::SameLine();
             ImGui::Checkbox("Sync Pan/Zoom", &app.sync_split_pan);
 
             const ImVec2 p_cpos = ImGui::GetCursorScreenPos();
             const ImVec2 p_csz = ImGui::GetContentRegionAvail();
-            app.doc.page_size_pts(app.pinned_page, app.pinned_w_pts, app.pinned_h_pts);
+            ref_doc.page_size_pts(ref_page, app.pinned_w_pts, app.pinned_h_pts);
             const float pdw = (app.rotation == 1 || app.rotation == 3) ? app.pinned_h_pts : app.pinned_w_pts;
             const float pdh = (app.rotation == 1 || app.rotation == 3) ? app.pinned_w_pts : app.pinned_h_pts;
 
@@ -1069,11 +1339,11 @@ int main(int argc, char** argv) {
             const float upy = app.sync_split_pan ? app.pan_y : app.pinned_pan_y;
             const int pzb = static_cast<int>(std::round(uzoom * 100.0f));
 
-            if (app.pinned_tex == nullptr || app.p_cached_page != app.pinned_page ||
+            if (app.pinned_tex == nullptr || app.p_cached_page != ref_page ||
                 app.p_cached_rot != app.rotation || std::abs(app.p_cached_zoom_bucket - pzb) >= 10) {
                 if (app.pinned_tex != nullptr) SDL_DestroyTexture(app.pinned_tex);
-                app.pinned_tex = create_texture_from_bitmap(renderer, app.doc.render_page(app.pinned_page, uzoom, app.rotation));
-                app.p_cached_page = app.pinned_page;
+                app.pinned_tex = create_texture_from_bitmap(renderer, ref_doc.render_page(ref_page, uzoom, app.rotation));
+                app.p_cached_page = ref_page;
                 app.p_cached_rot = app.rotation;
                 app.p_cached_zoom_bucket = pzb;
             }
@@ -1085,9 +1355,11 @@ int main(int argc, char** argv) {
                 pdl->AddImage(reinterpret_cast<ImTextureID>(app.pinned_tex), po, pe);
             }
             pdl->AddRect(po, pe, IM_COL32(245, 158, 11, 200), 0.0f, 0, 2.0f);
-            for (const auto& m : app.markups) {
-                if (m.page_index == app.pinned_page) {
-                    draw_markup_on_canvas(app, renderer, pdl, m, false, app.pinned_w_pts, app.pinned_h_pts, po, uzoom, app.rotation);
+            if (!app.compare_doc.is_open()) {
+                for (const auto& m : app.markups) {
+                    if (m.page_index == ref_page) {
+                        draw_markup_on_canvas(app, renderer, pdl, m, false, app.pinned_w_pts, app.pinned_h_pts, po, uzoom, app.rotation);
+                    }
                 }
             }
             ImGui::EndChild();
@@ -1099,7 +1371,7 @@ int main(int argc, char** argv) {
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         {
             if (show_split) {
-                ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "ACTIVE: Page %d", app.current_page + 1);
+                ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme), "ACTIVE: Page %d", app.current_page + 1);
             } else if (show_diff) {
                 ImGui::TextColored(ImVec4(0.95f, 0.36f, 0.34f, 1.0f), "RED = Pinned P.%d only", app.pinned_page + 1);
                 ImGui::SameLine();
@@ -1135,7 +1407,7 @@ int main(int argc, char** argv) {
                         app.d_cached_b != app.current_page || app.d_cached_rot != app.rotation ||
                         std::abs(app.d_cached_zoom_bucket - zoom_bucket) >= 10) {
                         if (app.diff_tex != nullptr) SDL_DestroyTexture(app.diff_tex);
-                        const auto ba = app.doc.render_page(app.pinned_page, app.zoom, app.rotation);
+                        const auto ba = ref_doc.render_page(ref_page, app.zoom, app.rotation);
                         const auto bb = app.doc.render_page(app.current_page, app.zoom, app.rotation);
                         app.diff_tex = create_texture_from_bitmap(renderer, hb::pdf::compute_visual_diff(ba, bb));
                         app.d_cached_a = app.pinned_page;
@@ -1205,7 +1477,7 @@ int main(int argc, char** argv) {
                                                   app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation);
                         }
                     }
-                    if (app.dragging_create && app.tool == ToolMode::CopySection) {
+                    if (app.dragging_create && (app.tool == ToolMode::CopySection || app.tool == ToolMode::CopyText)) {
                         const hb::pdf::PdfRect nr = app.active_draft.rect.normalized();
                         const ImVec2 p0 = pdf_to_screen(nr.left, nr.top, app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation);
                         const ImVec2 p1 = pdf_to_screen(nr.right, nr.bottom, app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation);
@@ -1219,10 +1491,45 @@ int main(int argc, char** argv) {
                         draw_markup_on_canvas(app, renderer, dl, app.active_draft, false,
                                               app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation);
                     }
+                    // Live rubber-band preview for Area polygon vertices
+                    if (!app.area_draft_pts.empty()) {
+                        const ImU32 acol = rgba_to_imu32(kPalette[app.color_idx].rgba);
+                        for (std::size_t i = 1; i < app.area_draft_pts.size(); ++i) {
+                            const ImVec2 a = pdf_to_screen(app.area_draft_pts[i - 1].first, app.area_draft_pts[i - 1].second,
+                                                           app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation);
+                            const ImVec2 b = pdf_to_screen(app.area_draft_pts[i].first, app.area_draft_pts[i].second,
+                                                           app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation);
+                            dl->AddLine(a, b, acol, 2.0f);
+                        }
+                        const ImVec2 last = pdf_to_screen(app.area_draft_pts.back().first, app.area_draft_pts.back().second,
+                                                          app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation);
+                        dl->AddLine(last, io.MousePos, acol, 1.5f);
+                        for (const auto& [px, py] : app.area_draft_pts) {
+                            dl->AddCircleFilled(pdf_to_screen(px, py, app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation),
+                                                3.5f, acol);
+                        }
+                    }
                 }
 
                 // Pointer interactions
                 const auto [pdf_x, pdf_y] = screen_to_pdf(io.MousePos, app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation);
+                if (canvas_hovered && app.tool == ToolMode::Area && ImGui::IsMouseClicked(ImGuiMouseButton_Right) &&
+                    app.area_draft_pts.size() >= 3) {
+                    hb::pdf::MarkupItem item{};
+                    item.id = app.next_markup_id++;
+                    item.page_index = app.current_page;
+                    item.kind = hb::pdf::MarkupKind::AreaPolygon;
+                    item.points = app.area_draft_pts;
+                    item.color_rgba = kPalette[app.color_idx].rgba;
+                    item.stroke_width = app.stroke_width;
+                    item.font_size = app.font_size;
+                    const auto [ap, pp] = hb::pdf::compute_polygon_area_perimeter_pts(item.points);
+                    item.text = hb::pdf::format_area_perimeter(ap, pp, app.pts_per_unit, app.measure_metric);
+                    app.markups.push_back(std::move(item));
+                    app.selected_markup_id = app.markups.back().id;
+                    app.area_draft_pts.clear();
+                    app.unsaved_changes = true;
+                }
                 if (canvas_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) app.dragging_pan = true;
                 if (app.dragging_pan) {
                     app.pan_x += io.MouseDelta.x;
@@ -1236,6 +1543,21 @@ int main(int argc, char** argv) {
                 if (canvas_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                     if (app.tool == ToolMode::Pan || show_diff) {
                         app.dragging_pan = true;
+                    } else if (app.tool == ToolMode::Area) {
+                        app.area_draft_pts.emplace_back(pdf_x, pdf_y);
+                        app.show_toast("Area point added (" + std::to_string(app.area_draft_pts.size()) +
+                                       ") - right-click or Enter to close polygon, Esc to cancel.", 3.0);
+                    } else if (app.tool == ToolMode::Count) {
+                        hb::pdf::MarkupItem pin{};
+                        pin.id = app.next_markup_id++;
+                        pin.page_index = app.current_page;
+                        pin.kind = hb::pdf::MarkupKind::CountPin;
+                        pin.rect = hb::pdf::PdfRect{pdf_x - 11.0f, pdf_y - 11.0f, pdf_x + 11.0f, pdf_y + 11.0f};
+                        pin.color_rgba = kPalette[app.color_idx].rgba;
+                        pin.text = std::to_string(app.next_count_num++);
+                        app.markups.push_back(std::move(pin));
+                        app.selected_markup_id = app.markups.back().id;
+                        app.unsaved_changes = true;
                     } else if (app.tool == ToolMode::PasteSection) {
                         app.paste_clipboard_at(pdf_x, pdf_y);
                     } else if (app.tool == ToolMode::AddText || app.tool == ToolMode::Comment) {
@@ -1350,6 +1672,14 @@ int main(int argc, char** argv) {
                             app.clip_h_pts = nr.height();
                             app.tool = ToolMode::PasteSection;
                             app.show_toast("Section copied! Click anywhere (same or another page) to paste.");
+                        } else if (app.tool == ToolMode::CopyText && nr.width() >= 4.0f && nr.height() >= 4.0f) {
+                            const std::string txt = app.doc.extract_text_in_rect(app.current_page, nr);
+                            if (!txt.empty()) {
+                                ImGui::SetClipboardText(txt.c_str());
+                                app.show_toast("Copied text: " + txt.substr(0, 60));
+                            } else {
+                                app.show_toast("No text found in selected region.");
+                            }
                         } else if (app.tool == ToolMode::Calibrate && seg_len >= 4.0f) {
                             app.pending_cal_dist_pts = seg_len;
                             app.open_cal_modal = true;
@@ -1448,8 +1778,9 @@ int main(int argc, char** argv) {
 
         // Status bar
         ImGui::Separator();
+        if (hb::ui::fonts().mono) ImGui::PushFont(hb::ui::fonts().mono);
         if (!app.toast_msg.empty() && ImGui::GetTime() < app.toast_until) {
-            ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.98f, 1.0f), "%s", app.toast_msg.c_str());
+            ImGui::TextColored(hb::ui::accent_fg(hb::ui::kAccentPdf, app.dark_theme), "%s", app.toast_msg.c_str());
         } else if (app.doc.is_open()) {
             ImGui::Text("%s  ·  %.1f x %.1f in  ·  Scale: %.1f pts/%s  ·  %zu markup%s%s",
                         app.doc.path().filename().string().c_str(),
@@ -1461,21 +1792,20 @@ int main(int argc, char** argv) {
             ImGui::TextDisabled("Ready · v%s · %s mode · PDFium (Apache-2.0)",
                                 hb::kVersion, app.portable ? "Portable" : "Installed");
         }
+        if (hb::ui::fonts().mono) ImGui::PopFont();
 
         ImGui::End();
 
         ImGui::Render();
-        SDL_SetRenderDrawColor(renderer, 30, 34, 42, 255);
+        unsigned char cr = 17, cg = 18, cb = 21;
+        hb::ui::get_clear_rgb(app.dark_theme, cr, cg, cb);
+        SDL_SetRenderDrawColor(renderer, cr, cg, cb, 255);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
 
         ++frame_counter;
         if (!screenshot_path.empty() && frame_counter >= 5) {
-            SDL_Surface* surf = SDL_RenderReadPixels(renderer, nullptr);
-            if (surf != nullptr) {
-                SDL_SaveBMP(surf, screenshot_path.c_str());
-                SDL_DestroySurface(surf);
-            }
+            hb::ui::save_renderer_png(renderer, screenshot_path);
             running = false;
         }
         if (screenshot_path.empty()) SDL_RenderPresent(renderer);

@@ -43,10 +43,24 @@ std::filesystem::path find_local_app_exe(const AppCatalogEntry& app,
                                          const std::filesystem::path& toolbox_dir,
                                          bool portable,
                                          const std::filesystem::path& custom_repo_dir = {});
+struct UsbKitResult {
+    bool ok = false;
+    int files_copied = 0;
+    std::string error;
+};
+
 DownloadResult download_app_with_deps(const AppCatalogEntry& app,
                                       const std::filesystem::path& dest_dir,
                                       std::atomic<bool>* cancel_flag = nullptr,
-                                      DownloadProgress* progress = nullptr);
+                                      DownloadProgress* progress = nullptr,
+                                      bool strict_sha256 = true);
+
+UsbKitResult export_offline_usb_kit(const std::vector<AppCatalogEntry>& catalog,
+                                    const std::filesystem::path& toolbox_exe,
+                                    const std::filesystem::path& toolbox_dir,
+                                    bool portable,
+                                    const std::filesystem::path& custom_repo_dir,
+                                    const std::filesystem::path& dest_dir);
 bool launch_process(const std::filesystem::path& exe_path,
                     const std::string& args,
                     bool wait_for_exit = false,

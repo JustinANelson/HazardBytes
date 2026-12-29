@@ -119,6 +119,32 @@ private:
     std::thread worker_;
 };
 
+struct FolderGrowth {
+    std::string path;
+    std::int64_t delta_bytes = 0;
+    std::uint64_t old_bytes = 0;
+    std::uint64_t new_bytes = 0;
+};
+
+bool save_dir_snapshot(const ScanTree& tree,
+                       const std::filesystem::path& out_path,
+                       std::uint64_t min_dir_bytes = 1024ULL * 1024ULL);
+
+std::vector<FolderGrowth> diff_with_snapshot(const ScanTree& current_tree,
+                                             const std::filesystem::path& old_snapshot_path,
+                                             std::size_t limit = 100);
+
+struct InstalledApp {
+    std::string name;
+    std::string publisher;
+    std::string version;
+    std::string install_date;
+    std::uint64_t estimated_bytes = 0;
+    std::string install_location;
+};
+
+std::vector<InstalledApp> enumerate_installed_apps();
+
 std::string csv_escape(std::string_view s);
 bool export_folder_csv(const ScanTree& tree, std::uint32_t root_id, const std::filesystem::path& out_path);
 bool export_top_files_csv(const ScanTree& tree, const std::vector<FileEntry>& files, const std::filesystem::path& out_path);

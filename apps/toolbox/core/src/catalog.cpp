@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <vector>
 
 #ifdef _WIN32
@@ -59,12 +60,60 @@ std::vector<AppCatalogEntry> default_catalog() {
             "pdf_reader",
             "HazardBytes PDF",
             hb::kVersion,
-            "Fast PDFium-backed viewer & construction-doc markup tool: copy/paste sections over drawings, comments, add text, redlines, search & bookmarks.",
+            "Fast PDFium-backed viewer & construction-doc markup tool: copy/paste sections, Split/Diff, Cloud, Measure, stamps, search & bookmarks.",
             "hb_pdf.exe",
             {"pdfium.dll"},
             "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_pdf.exe",
             "",
-            4587008 + 7876608,
+            4630016 + 7876608,
+            false,
+        },
+        AppCatalogEntry{
+            "convert",
+            "HazardBytes Convert",
+            hb::kVersion,
+            "Offline batch image resizer, compressor & format converter (JPG/PNG/BMP) - strips all GPS/EXIF metadata automatically.",
+            "hb_convert.exe",
+            {},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_convert.exe",
+            "",
+            0,
+            false,
+        },
+        AppCatalogEntry{
+            "calc",
+            "HazardBytes Calc",
+            hb::kVersion,
+            "Construction feet-inch-fraction calculator, tape history, concrete yards/bags, stair rise/run, roof pitch & unit converter.",
+            "hb_calc.exe",
+            {},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_calc.exe",
+            "",
+            0,
+            false,
+        },
+        AppCatalogEntry{
+            "pad",
+            "HazardBytes Pad",
+            hb::kVersion,
+            "Fast offline plain-text/Markdown scratchpad with reusable RFI, punch-list & field-verification snippet templates.",
+            "hb_pad.exe",
+            {},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_pad.exe",
+            "",
+            0,
+            false,
+        },
+        AppCatalogEntry{
+            "drop",
+            "HazardBytes Drop",
+            hb::kVersion,
+            "Zero-account LAN-only file & clipboard transfer over TCP with shared PIN authentication and SHA-256 verification.",
+            "hb_drop.exe",
+            {},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_drop.exe",
+            "",
+            0,
             false,
         },
     };
@@ -118,15 +167,33 @@ std::filesystem::path find_local_app_exe(const AppCatalogEntry& app,
 DownloadResult download_app_with_deps(const AppCatalogEntry& app,
                                       const std::filesystem::path& dest_dir,
                                       std::atomic<bool>* cancel_flag,
-                                      DownloadProgress* progress) {
+                                      DownloadProgress* progress,
+                                      bool strict_sha256) {
     DownloadResult res{};
     if (app.download_url.empty() || app.exe_name.empty()) {
         res.error = "No download URL configured for " + app.name + ".";
         return res;
     }
 
+    const bool is_remote_http = (app.download_url.rfind("http://", 0) == 0 ||
+                                 app.download_url.rfind("https://", 0) == 0);
+
+    // Fetch sibling SHA256SUMS.txt manifest when available to verify exe AND companion DLLs.
+    const auto sums = fetch_sha256sums(derive_sibling_url(app.download_url, "SHA256SUMS.txt"));
+    auto expected_for = [&](const std::string& filename, const std::string& fallback_sha) -> std::string {
+        if (!fallback_sha.empty()) return fallback_sha;
+        const auto it = sums.find(filename);
+        return it != sums.end() ? it->second : std::string{};
+    };
+
+    const std::string exe_sha = expected_for(app.exe_name, app.sha256);
+    if (strict_sha256 && is_remote_http && exe_sha.empty()) {
+        res.error = "Refused unverified remote download (missing SHA-256 entry in SHA256SUMS.txt).";
+        return res;
+    }
+
     const std::filesystem::path exe_dest = dest_dir / app.exe_name;
-    res = download_file_verified(app.download_url, exe_dest, app.sha256, cancel_flag, progress);
+    res = download_file_verified(app.download_url, exe_dest, exe_sha, cancel_flag, progress);
     if (!res.ok) {
         return res;
     }
@@ -135,8 +202,17 @@ DownloadResult download_app_with_deps(const AppCatalogEntry& app,
     std::vector<std::filesystem::path> fetched_deps;
     for (const std::string& dep : app.extra_files) {
         const std::string dep_url = derive_sibling_url(app.download_url, dep);
+        const std::string dep_sha = expected_for(dep, {});
+        if (strict_sha256 && is_remote_http && dep_sha.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(exe_dest, ec);
+            for (const auto& prev : fetched_deps) std::filesystem::remove(prev, ec);
+            DownloadResult fail{};
+            fail.error = "Refused unverified dependency " + dep + " (missing SHA-256 entry).";
+            return fail;
+        }
         const std::filesystem::path dep_dest = dest_dir / dep;
-        const DownloadResult dep_res = download_file_verified(dep_url, dep_dest, {}, cancel_flag, progress);
+        const DownloadResult dep_res = download_file_verified(dep_url, dep_dest, dep_sha, cancel_flag, progress);
         if (!dep_res.ok) {
             std::error_code ec;
             std::filesystem::remove(exe_dest, ec);
@@ -150,6 +226,63 @@ DownloadResult download_app_with_deps(const AppCatalogEntry& app,
         fetched_deps.push_back(dep_dest);
     }
 
+    return res;
+}
+
+UsbKitResult export_offline_usb_kit(const std::vector<AppCatalogEntry>& catalog,
+                                    const std::filesystem::path& toolbox_exe,
+                                    const std::filesystem::path& toolbox_dir,
+                                    bool portable,
+                                    const std::filesystem::path& custom_repo_dir,
+                                    const std::filesystem::path& dest_dir) {
+    UsbKitResult res{};
+    if (dest_dir.empty()) {
+        res.error = "No destination folder chosen.";
+        return res;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dest_dir, ec);
+    if (ec) {
+        res.error = "Unable to create USB kit folder: " + ec.message();
+        return res;
+    }
+
+    // Write portable.flag so every exe launched from the kit stays strictly portable.
+    {
+        std::ofstream flag(dest_dir / "portable.flag", std::ios::binary | std::ios::trunc);
+        if (flag) {
+            flag << "HazardBytes Portable USB Kit\n";
+            ++res.files_copied;
+        }
+    }
+
+    if (!toolbox_exe.empty() && file_exists(toolbox_exe)) {
+        std::filesystem::copy_file(toolbox_exe, dest_dir / toolbox_exe.filename(),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (!ec) ++res.files_copied;
+        ec.clear();
+    }
+
+    for (const auto& entry : catalog) {
+        const auto local_exe = find_local_app_exe(entry, toolbox_dir, portable, custom_repo_dir);
+        if (local_exe.empty()) continue;
+        std::filesystem::copy_file(local_exe, dest_dir / entry.exe_name,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (!ec) ++res.files_copied;
+        ec.clear();
+        for (const auto& dep : entry.extra_files) {
+            const auto dep_src = local_exe.parent_path() / dep;
+            if (file_exists(dep_src)) {
+                std::filesystem::copy_file(dep_src, dest_dir / dep,
+                                           std::filesystem::copy_options::overwrite_existing, ec);
+                if (!ec) ++res.files_copied;
+                ec.clear();
+            }
+        }
+    }
+
+    res.ok = res.files_copied > 1;
+    if (!res.ok) res.error = "No ready suite executables found to export.";
     return res;
 }
 

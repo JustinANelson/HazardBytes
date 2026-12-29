@@ -82,6 +82,55 @@ int main() {
                   "pdfium.dll") ==
               "https://github.com/JustinANelson/HazardBytes/releases/latest/download/pdfium.dll");
 
+        // 5. SHA256SUMS.txt parsing
+        const std::string sums_text =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  hb_pdf.exe\n"
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *pdfium.dll\n";
+        const auto parsed = hb::toolbox::parse_sha256sums(sums_text);
+        CHECK(parsed.size() == 2);
+        CHECK(parsed.at("hb_pdf.exe") == abc_sha);
+        CHECK(parsed.at("pdfium.dll") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+        // 6. Atomic replace preserves existing file on SHA mismatch
+        const auto existing_dest = tmp / "keep.bin";
+        {
+            std::ofstream out(existing_dest, std::ios::binary);
+            out << "ORIGINAL";
+        }
+        const auto mismatch_res = hb::toolbox::download_file_verified(
+            src.string(), existing_dest,
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+        CHECK(!mismatch_res.ok);
+        {
+            std::ifstream in(existing_dest, std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(body == "ORIGINAL");
+        }
+
+        // 7. Strict SHA-256 refuses unverified remote HTTP downloads without manifest entry
+        hb::toolbox::AppCatalogEntry remote_unverified{};
+        remote_unverified.id = "fake";
+        remote_unverified.name = "Fake Remote";
+        remote_unverified.exe_name = "hb_fake_missing.exe";
+        remote_unverified.download_url = "https://127.0.0.1:1/hb_fake_missing.exe";
+        const auto refused = hb::toolbox::download_app_with_deps(remote_unverified, tmp / "unverified_out", nullptr, nullptr, true);
+        CHECK(!refused.ok);
+        CHECK(refused.error.find("SHA-256") != std::string::npos);
+
+        // 8. Export offline USB kit writes portable.flag + ready app + companion DLL
+        const auto kit_dir = tmp / "usb_kit";
+        const auto fake_tb = tmp / "hb_toolbox.exe";
+        {
+            std::ofstream out(fake_tb, std::ios::binary);
+            out << "tb-bin";
+        }
+        const auto kit = hb::toolbox::export_offline_usb_kit({pkg}, fake_tb, tmp / "none", true, pkg_dest, kit_dir);
+        CHECK(kit.ok);
+        CHECK(std::filesystem::exists(kit_dir / "portable.flag", ec));
+        CHECK(std::filesystem::exists(kit_dir / "hb_toolbox.exe", ec));
+        CHECK(std::filesystem::exists(kit_dir / "source.bin", ec));
+        CHECK(std::filesystem::exists(kit_dir / "pdfium.dll", ec));
+
         std::filesystem::remove_all(tmp, ec);
     }
 

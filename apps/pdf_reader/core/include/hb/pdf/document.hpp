@@ -55,6 +55,8 @@ enum class MarkupKind : std::uint8_t {
     Freehand = 6,
     RevisionCloud = 7,
     MeasureLine = 8,
+    AreaPolygon = 9,
+    CountPin = 10,
 };
 
 const char* markup_kind_name(MarkupKind kind);
@@ -83,6 +85,7 @@ public:
 
     bool open(const std::filesystem::path& path, std::string* error_out = nullptr);
     void close();
+    bool has_changed_on_disk() const;
 
     bool is_open() const noexcept { return doc_ != nullptr; }
     const std::filesystem::path& path() const noexcept { return path_; }
@@ -96,10 +99,17 @@ public:
     std::vector<SearchMatch> search_text(std::string_view query_utf8,
                                          bool match_case = false,
                                          int max_matches = 500) const;
+    std::string extract_text_in_rect(int page_index, PdfRect pdf_rect) const;
 
     bool save_copy(const std::filesystem::path& out_path,
                    const std::vector<MarkupItem>& markups,
                    std::string* error_out = nullptr) const;
+    bool export_page_png(int page_index,
+                         float scale,
+                         int rotation_steps,
+                         const std::vector<MarkupItem>& markups,
+                         const std::filesystem::path& out_png,
+                         std::string* error_out = nullptr) const;
 
     // Page Organizer (powered by PDFium FPDF_ImportPages)
     bool extract_pages(std::string_view page_range,
@@ -113,12 +123,21 @@ private:
     void* doc_ = nullptr; // FPDF_DOCUMENT
     std::filesystem::path path_;
     std::vector<std::uint8_t> file_bytes_;
+    std::filesystem::file_time_type loaded_mtime_{};
+    bool has_loaded_mtime_ = false;
 };
 
 // Pure geometry & comparison helpers (shared by UI canvas and PDF export)
 std::vector<std::pair<float, float>> generate_revision_cloud_points(PdfRect rect, float arc_radius = 10.0f);
+std::pair<float, float> compute_polygon_area_perimeter_pts(const std::vector<std::pair<float, float>>& pts);
+std::string format_area_perimeter(float area_pts2, float perim_pts, float pts_per_unit, bool metric);
 std::string format_measurement(float pdf_dist_pts, float pts_per_unit, bool metric);
 PageBitmap compute_visual_diff(const PageBitmap& rev_a, const PageBitmap& rev_b);
+
+bool export_markups_csv(const std::vector<MarkupItem>& markups, const std::filesystem::path& out_path);
+bool export_markups_markdown(const std::vector<MarkupItem>& markups,
+                             std::string_view doc_name,
+                             const std::filesystem::path& out_path);
 
 std::filesystem::path bookmarks_sidecar_path(const std::filesystem::path& pdf_path);
 std::vector<BookmarkItem> load_custom_bookmarks(const std::filesystem::path& pdf_path);

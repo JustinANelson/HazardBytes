@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(HazardBytes VERSION 0.1.0 LANGUAGES C CXX)
 
-set(HB_VERSION_STRING "0.1.0-alpha.2")
+set(HB_VERSION_STRING "0.1.0-alpha.4")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,3 +24,7 @@ add_subdirectory(libs/hb_ui)
 add_subdirectory(apps/sweep)
 add_subdirectory(apps/toolbox)
 add_subdirectory(apps/pdf_reader)
+add_subdirectory(apps/convert)
+add_subdirectory(apps/calc)
+add_subdirectory(apps/pad)
+add_subdirectory(apps/drop)

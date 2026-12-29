@@ -12,6 +12,12 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#    define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
+#  endif
+#  ifndef FILE_ATTRIBUTE_RECALL_ON_OPEN
+#    define FILE_ATTRIBUTE_RECALL_ON_OPEN 0x00040000
+#  endif
 #endif
 
 namespace hb::disk {
@@ -162,11 +168,20 @@ DirScanResult scan_single_dir_win32(const std::wstring& dir_path) {
             }
             res.dirs += 1;
         } else {
-            ULARGE_INTEGER sz{};
-            sz.LowPart = ffd.nFileSizeLow;
-            sz.HighPart = ffd.nFileSizeHigh;
-            rec.size = sz.QuadPart;
-            res.bytes += rec.size;
+            const DWORD attrs = ffd.dwFileAttributes;
+            const bool is_cloud = (attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS |
+                                            FILE_ATTRIBUTE_RECALL_ON_OPEN |
+                                            FILE_ATTRIBUTE_OFFLINE)) != 0;
+            if (is_cloud) {
+                rec.flags |= kFlagCloudPlaceholder;
+                rec.size = 0; // Do not inflate local disk usage with cloud-only placeholders.
+            } else {
+                ULARGE_INTEGER sz{};
+                sz.LowPart = ffd.nFileSizeLow;
+                sz.HighPart = ffd.nFileSizeHigh;
+                rec.size = sz.QuadPart;
+                res.bytes += rec.size;
+            }
             res.files += 1;
         }
         res.entries.push_back(std::move(rec));

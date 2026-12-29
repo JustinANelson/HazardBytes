@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace hb::toolbox {
 
@@ -36,5 +37,11 @@ DownloadResult download_file_verified(const std::string& url_or_path,
                                       std::string_view expected_sha256_hex = {},
                                       std::atomic<bool>* cancel_flag = nullptr,
                                       DownloadProgress* progress = nullptr);
+
+// Parses "<64-hex>  <filename>" lines from a SHA256SUMS.txt manifest.
+std::unordered_map<std::string, std::string> parse_sha256sums(std::string_view text);
+std::unordered_map<std::string, std::string> fetch_sha256sums(const std::string& url_or_path);
+// Queries GitHub Releases latest redirect tag (returns e.g. "v0.1.0-alpha.4" or empty on offline/error).
+std::string fetch_latest_release_tag(const std::string& repo_slug = "JustinANelson/HazardBytes");
 
 } // namespace hb::toolbox

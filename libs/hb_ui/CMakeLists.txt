@@ -45,6 +45,7 @@ add_library(hb_ui STATIC
     ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp
     src/theme.cpp
     src/platform.cpp
+    src/screenshot.cpp
 )
 
 target_include_directories(hb_ui PUBLIC
