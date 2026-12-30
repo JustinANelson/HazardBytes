@@ -3,6 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <set>
+#include <mutex>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -34,6 +37,16 @@ enum class RotateMode : int {
     Rot180 = 3,
 };
 
+// File names a batch may not write to: its own source pictures and what it has written so far.
+class OutputNames {
+public:
+    bool claim(const std::filesystem::path& p); // false if the name is already taken
+
+private:
+    std::mutex mutex_;
+    std::set<std::wstring> names_;
+};
+
 struct ConvertOptions {
     OutputFormat format = OutputFormat::Jpg;
     int jpg_quality = 85;
@@ -61,6 +74,7 @@ struct ConvertOptions {
     std::filesystem::path base_input_root;
     bool preserve_subfolders = true;
     ConflictAction conflict_action = ConflictAction::Overwrite;
+    std::shared_ptr<OutputNames> taken; // shared by one batch, so its pictures never replace each other
 
     RotateMode rotate = RotateMode::None;
     bool flip_h = false;

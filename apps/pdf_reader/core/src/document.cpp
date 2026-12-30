@@ -1,3 +1,4 @@
+#include "hb/files.hpp"
 #include "hb/pdf/document.hpp"
 #include "hb/image_io.hpp"
 
@@ -219,36 +220,13 @@ static bool serialize(FPDF_DOCUMENT doc, std::vector<std::uint8_t>& out) {
     return true;
 }
 
-// Writes to a temporary file first so a failed save never damages an existing PDF.
-static bool write_file_atomic(const std::filesystem::path& out_path,
-                              const std::vector<std::uint8_t>& bytes,
-                              std::string* error_out) {
-    std::filesystem::path part = out_path;
-    part += ".part";
-    std::error_code ec;
-    {
-        std::ofstream out(part, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        out.flush();
-        if (!out) {
-            out.close();
-            std::filesystem::remove(part, ec);
-            if (error_out != nullptr) *error_out = "Unable to write output file.";
-            return false;
-        }
-    }
-    std::filesystem::rename(part, out_path, ec);
-    if (ec) {
-        const std::string reason = ec.message();
-        std::filesystem::remove(part, ec);
-        if (error_out != nullptr) *error_out = "Unable to replace output file (is it open in another program?): " + reason;
-        return false;
-    }
-    return true;
+// The file is only replaced once the new one is complete, so a failed save never damages it.
+static bool write_bytes(const std::filesystem::path& out_path, const std::vector<std::uint8_t>& bytes, std::string* error_out) {
+    return hb::write_file_atomic(out_path, {reinterpret_cast<const char*>(bytes.data()), bytes.size()}, error_out);
 }
 
 static FPDF_DOCUMENT load_scratch(std::vector<std::uint8_t>& bytes) {
-    return FPDF_LoadMemDocument(bytes.data(), static_cast<int>(bytes.size()), nullptr);
+    return FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
 }
 
 void build_markup_objects(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m,
@@ -619,7 +597,7 @@ bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out
         return false;
     }
 
-    FPDF_DOCUMENT d = FPDF_LoadMemDocument(bytes.data(), static_cast<int>(bytes.size()), nullptr);
+    FPDF_DOCUMENT d = FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
     if (d == nullptr) {
         const unsigned long err = FPDF_GetLastError();
         if (error_out != nullptr) {
@@ -1080,7 +1058,7 @@ bool PdfDocument::export_page_png(int page_index,
 
     // Apply markups on a clean scratch copy of the page and render directly to BGRA.
     std::vector<std::uint8_t> scratch = file_bytes_;
-    FPDF_DOCUMENT tmp_doc = FPDF_LoadMemDocument(scratch.data(), static_cast<int>(scratch.size()), nullptr);
+    FPDF_DOCUMENT tmp_doc = FPDF_LoadMemDocument64(scratch.data(), scratch.size(), nullptr);
     if (tmp_doc == nullptr) {
         if (error_out != nullptr) *error_out = "Failed to load scratch document for PNG export.";
         return false;
@@ -1142,7 +1120,7 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
 
     // Load a clean scratch copy from source bytes so the live viewer doc stays intact.
     std::vector<std::uint8_t> scratch = file_bytes_;
-    FPDF_DOCUMENT save_doc = FPDF_LoadMemDocument(scratch.data(), static_cast<int>(scratch.size()), nullptr);
+    FPDF_DOCUMENT save_doc = FPDF_LoadMemDocument64(scratch.data(), scratch.size(), nullptr);
     if (save_doc == nullptr) {
         if (error_out != nullptr) *error_out = "Failed to prepare scratch document for saving.";
         return false;
@@ -1213,7 +1191,7 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
             if (intact) bytes = std::move(upgraded);
         }
     }
-    return write_file_atomic(out_path, bytes, error_out);
+    return write_bytes(out_path, bytes, error_out);
 }
 
 // A new document whose only page shows `parts`. Returns an FPDF_DOCUMENT, or null.
@@ -1297,7 +1275,7 @@ bool export_view_pdf(const std::vector<ViewPart>& parts, const std::filesystem::
         if (error_out != nullptr) *error_out = "Failed while saving the PDF.";
         return false;
     }
-    return write_file_atomic(out_path, bytes, error_out);
+    return write_bytes(out_path, bytes, error_out);
 }
 
 PageBitmap render_view(const std::vector<ViewPart>& parts, float scale) {
@@ -1358,7 +1336,7 @@ bool PdfDocument::extract_pages(std::string_view page_range,
         if (error_out != nullptr) *error_out = "Failed while saving extracted PDF.";
         return false;
     }
-    return write_file_atomic(out_path, bytes, error_out);
+    return write_bytes(out_path, bytes, error_out);
 }
 
 bool PdfDocument::merge_with_pdf(const std::filesystem::path& append_pdf_path,
@@ -1386,7 +1364,7 @@ bool PdfDocument::merge_with_pdf(const std::filesystem::path& append_pdf_path,
         return false;
     }
 
-    FPDF_DOCUMENT other = FPDF_LoadMemDocument(other_bytes.data(), static_cast<int>(other_bytes.size()), nullptr);
+    FPDF_DOCUMENT other = FPDF_LoadMemDocument64(other_bytes.data(), other_bytes.size(), nullptr);
     if (other == nullptr) {
         if (error_out != nullptr) *error_out = "PDFium failed to load PDF to merge.";
         return false;
@@ -1414,7 +1392,7 @@ bool PdfDocument::merge_with_pdf(const std::filesystem::path& append_pdf_path,
         if (error_out != nullptr) *error_out = "Failed while saving merged PDF.";
         return false;
     }
-    return write_file_atomic(out_path, bytes, error_out);
+    return write_bytes(out_path, bytes, error_out);
 }
 
 std::vector<std::pair<float, float>> generate_revision_cloud_points(PdfRect rect, float arc_radius) {
@@ -1666,10 +1644,7 @@ bool save_custom_bookmarks(const std::filesystem::path& pdf_path,
         std::filesystem::remove(sidecar, ec);
         return true;
     }
-    std::ofstream out(sidecar, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return false;
-    }
+    std::ostringstream out;
     for (const auto& b : bookmarks) {
         std::string safe_title = b.title;
         for (char& ch : safe_title) {
@@ -1677,7 +1652,7 @@ bool save_custom_bookmarks(const std::filesystem::path& pdf_path,
         }
         out << b.page_index << '\t' << safe_title << '\n';
     }
-    return static_cast<bool>(out);
+    return hb::write_file_atomic(sidecar, out.view());
 }
 
 static std::string pdf_csv_escape(std::string_view s) {

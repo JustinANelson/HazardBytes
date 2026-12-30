@@ -209,6 +209,10 @@ bool is_protected_system_path(std::string_view path_utf8) {
         if (rel == "users") {
             return true;
         }
+        // ... and each profile folder as a whole (Users\\name).
+        if (matches_prefix(rel, "users") && rel.find('\\', 6) == std::string::npos) {
+            return true;
+        }
         static constexpr const char* kProtectedRootFiles[] = {
             "pagefile.sys",
             "hiberfil.sys",

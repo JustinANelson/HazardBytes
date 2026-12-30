@@ -1,4 +1,5 @@
 #include "hb/pdf/recovery.hpp"
+#include "hb/files.hpp"
 
 #include "annotations.hpp"
 
@@ -74,8 +75,7 @@ struct Reader {
 };
 
 std::string to_utf8(const std::filesystem::path& p) {
-    const auto s = p.u8string();
-    return {reinterpret_cast<const char*>(s.data()), s.size()};
+    return hb::path_utf8(p);
 }
 std::filesystem::path from_utf8(const std::string& s) {
     return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
@@ -96,7 +96,7 @@ bool owner_is_running(const std::filesystem::path& file) {
     }
     return GetLastError() == ERROR_ACCESS_DENIED;
 #else
-    const long pid = std::strtol(file.stem().string().c_str(), nullptr, 10);
+    const long pid = std::strtol(hb::path_utf8(file.stem()).c_str(), nullptr, 10);
     return pid > 0 && ::kill(static_cast<pid_t>(pid), 0) == 0;
 #endif
 }

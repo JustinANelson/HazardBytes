@@ -1,4 +1,5 @@
 #include "hb/disk/startup.hpp"
+#include "hb/files.hpp"
 
 #include <algorithm>
 #include <array>
@@ -282,15 +283,15 @@ void enumerate_startup_folder(const std::filesystem::path& folder,
             ec.clear();
             continue;
         }
-        const std::string fname = entry.path().filename().string();
+        const std::string fname = hb::path_utf8(entry.path().filename());
         if (to_lower_ascii(fname) == "desktop.ini") {
             continue;
         }
         StartupEntry e{};
         e.name = fname;
-        e.command = entry.path().string();
+        e.command = hb::path_utf8(entry.path());
         e.executable_path = e.command;
-        e.location_detail = folder.string();
+        e.location_detail = hb::path_utf8(folder);
         e.source = source;
         e.requires_admin = requires_admin;
         e.can_toggle = true;
@@ -320,7 +321,7 @@ void enumerate_scheduled_tasks(bool include_microsoft, std::vector<StartupEntry>
         if (entry_ec) {
             continue;
         }
-        const std::string rel_str = rel.string();
+        const std::string rel_str = hb::path_utf8(rel);
         if (!include_microsoft) {
             const std::string rel_low = to_lower_ascii(rel_str);
             if (rel_low == "microsoft" || rel_low.rfind("microsoft\\", 0) == 0) {
@@ -346,7 +347,7 @@ void enumerate_scheduled_tasks(bool include_microsoft, std::vector<StartupEntry>
         const std::string enabled_str = to_lower_ascii(extract_xml_tag(xml, "Enabled"));
 
         StartupEntry e{};
-        e.name = it->path().filename().string();
+        e.name = hb::path_utf8(it->path().filename());
         e.command = args.empty() ? cmd : (cmd + " " + args);
         e.executable_path = extract_executable_path(cmd);
         e.location_detail = "\\" + rel_str;
@@ -465,14 +466,14 @@ std::vector<StartupEntry> enumerate_startup_entries(bool include_microsoft_tasks
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
         StartupSource::HklmRun32, true, true, entries);
 
-    if (const char* appdata = std::getenv("APPDATA"); appdata != nullptr && *appdata != '\0') {
+    if (const auto appdata = hb::env_path("APPDATA"); !appdata.empty()) {
         enumerate_startup_folder(
-            std::filesystem::path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
+            appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
             HKEY_CURRENT_USER, StartupSource::UserStartupFolder, false, entries);
     }
-    if (const char* progdata = std::getenv("PROGRAMDATA"); progdata != nullptr && *progdata != '\0') {
+    if (const auto progdata = hb::env_path("PROGRAMDATA"); !progdata.empty()) {
         enumerate_startup_folder(
-            std::filesystem::path(progdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
+            progdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
             HKEY_LOCAL_MACHINE, StartupSource::CommonStartupFolder, true, entries);
     }
 

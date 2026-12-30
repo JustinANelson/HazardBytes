@@ -1,8 +1,10 @@
 #include "hb/disk/cleanup.hpp"
+#include "hb/files.hpp"
 #include "hb/disk/analysis.hpp"
 #include "hb/fs_links.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cstdlib>
 #include <string_view>
@@ -34,11 +36,12 @@ bool starts_with_icase(std::string_view s, std::string_view prefix) {
     return true;
 }
 
-std::filesystem::path env_path(const char* name) {
-    if (const char* val = std::getenv(name); val != nullptr && *val != '\0') {
-        return std::filesystem::path(val);
-    }
-    return {};
+// Changed within the last `hours`, or impossible to tell.
+bool too_new(const std::filesystem::path& p, int hours) {
+    if (hours <= 0) return false;
+    std::error_code ec;
+    const auto changed = std::filesystem::last_write_time(p, ec);
+    return ec || std::filesystem::file_time_type::clock::now() - changed < std::chrono::hours(hours);
 }
 
 bool dir_exists(const std::filesystem::path& p) {
@@ -53,7 +56,8 @@ void measure_dir(const std::filesystem::path& root,
                  std::string_view prefix,
                  std::uint64_t& bytes_out,
                  std::uint64_t& files_out,
-                 std::atomic<bool>* cancel_flag) {
+                 std::atomic<bool>* cancel_flag,
+                 int min_age_hours = 0) {
     std::error_code ec;
     if (!std::filesystem::is_directory(root, ec) || ec) {
         return;
@@ -75,11 +79,12 @@ void measure_dir(const std::filesystem::path& root,
         }
         if (std::filesystem::is_regular_file(st)) {
             if (!prefix.empty()) {
-                const std::string fname = it->path().filename().string();
+                const std::string fname = hb::path_utf8(it->path().filename());
                 if (!starts_with_icase(fname, prefix)) {
                     continue;
                 }
             }
+            if (too_new(it->path(), min_age_hours)) continue;
             const auto sz = it->file_size(st_ec);
             if (!st_ec) {
                 bytes_out += sz;
@@ -92,8 +97,9 @@ void measure_dir(const std::filesystem::path& root,
 void clean_dir(const std::filesystem::path& root,
                std::string_view prefix,
                CleanupReport& report,
-               std::atomic<bool>* cancel_flag) {
-    if (root.empty() || is_protected_system_path(root.string())) {
+               std::atomic<bool>* cancel_flag,
+               int min_age_hours = 0) {
+    if (root.empty() || is_protected_system_path(hb::path_utf8(root))) {
         return;
     }
     std::error_code ec;
@@ -120,17 +126,17 @@ void clean_dir(const std::filesystem::path& root,
             continue;
         }
         if (std::filesystem::is_directory(st)) {
-            if (prefix.empty()) {
+            if (prefix.empty() && !too_new(it->path(), min_age_hours)) {
                 dirs.push_back(it->path());
             }
         } else if (std::filesystem::is_regular_file(st)) {
             if (!prefix.empty()) {
-                const std::string fname = it->path().filename().string();
+                const std::string fname = hb::path_utf8(it->path().filename());
                 if (!starts_with_icase(fname, prefix)) {
                     continue;
                 }
             }
-            files.push_back(it->path());
+            if (!too_new(it->path(), min_age_hours)) files.push_back(it->path());
         }
     }
 
@@ -164,6 +170,14 @@ void clean_dir(const std::filesystem::path& root,
 
 } // namespace
 
+bool looks_like_temp_folder(const std::filesystem::path& p) {
+    for (const auto& part : p) {
+        const std::string name = hb::path_utf8(part);
+        if (name.size() <= 5 && (starts_with_icase(name, "temp") || starts_with_icase(name, "tmp"))) return true;
+    }
+    return false;
+}
+
 const char* cleanup_category_name(CleanupCategory cat) {
     switch (cat) {
         case CleanupCategory::WindowsTemp: return "System Temp";
@@ -180,15 +194,16 @@ const char* cleanup_category_name(CleanupCategory cat) {
 std::vector<CleanupTarget> discover_cleanup_targets() {
     std::vector<CleanupTarget> targets;
 #ifdef _WIN32
-    const auto temp_dir = env_path("TEMP");
-    const auto local_app = env_path("LOCALAPPDATA");
-    const auto user_profile = env_path("USERPROFILE");
+    const auto temp_dir = hb::env_path("TEMP");
+    const auto local_app = hb::env_path("LOCALAPPDATA");
+    const auto user_profile = hb::env_path("USERPROFILE");
 
-    if (dir_exists(temp_dir)) {
+    if (dir_exists(temp_dir) && looks_like_temp_folder(temp_dir)) {
         CleanupTarget t{};
         t.id = "win_temp";
         t.name = "Windows User Temp";
-        t.description = "Temporary files created by apps (%TEMP%). Locked in-use files are safely skipped.";
+        t.description = "Temporary files older than a day (%TEMP%). Newer and in-use files are left alone.";
+        t.min_age_hours = 24;
         t.category = CleanupCategory::WindowsTemp;
         t.paths.push_back(temp_dir);
         t.default_selected = true;
@@ -344,7 +359,7 @@ void analyze_cleanup_targets(std::vector<CleanupTarget>& targets, std::atomic<bo
         for (const auto& p : t.paths) {
             if (dir_exists(p)) {
                 t.exists = true;
-                measure_dir(p, t.filename_prefix, t.total_bytes, t.file_count, cancel_flag);
+                measure_dir(p, t.filename_prefix, t.total_bytes, t.file_count, cancel_flag, t.min_age_hours);
             }
         }
     }
@@ -367,7 +382,7 @@ std::vector<CleanupFilePreview> preview_cleanup_target(const CleanupTarget& targ
             }
             if (!it->is_regular_file(ec) || ec) { ec.clear(); continue; }
             if (!target.filename_prefix.empty()) {
-                const std::string fn = it->path().filename().string();
+                const std::string fn = hb::path_utf8(it->path().filename());
                 if (fn.size() < target.filename_prefix.size()) continue;
                 bool match = true;
                 for (std::size_t i = 0; i < target.filename_prefix.size(); ++i) {
@@ -379,6 +394,7 @@ std::vector<CleanupFilePreview> preview_cleanup_target(const CleanupTarget& targ
                 }
                 if (!match) continue;
             }
+            if (too_new(it->path(), target.min_age_hours)) continue;
             const auto sz = it->file_size(ec);
             if (ec) { ec.clear(); continue; }
             out.push_back(CleanupFilePreview{it->path(), sz});
@@ -395,7 +411,7 @@ std::vector<ArtifactHit> find_empty_and_dev_artifacts(const std::filesystem::pat
                                                       std::size_t max_hits,
                                                       std::atomic<bool>* cancel_flag) {
     std::vector<ArtifactHit> out;
-    if (root.empty() || max_hits == 0 || is_protected_system_path(root.string())) return out;
+    if (root.empty() || max_hits == 0 || is_protected_system_path(hb::path_utf8(root))) return out;
     std::error_code ec;
     if (!std::filesystem::is_directory(root, ec) || ec) return out;
 
@@ -418,7 +434,7 @@ std::vector<ArtifactHit> find_empty_and_dev_artifacts(const std::filesystem::pat
         }
         if (!std::filesystem::is_directory(st)) continue;
 
-        const std::string fname = it->path().filename().string();
+        const std::string fname = hb::path_utf8(it->path().filename());
         if (is_dev_artifact(fname)) {
             std::uint64_t bytes = 0, files = 0;
             measure_dir(it->path(), {}, bytes, files, cancel_flag);
@@ -435,7 +451,7 @@ std::vector<ArtifactHit> find_empty_and_dev_artifacts(const std::filesystem::pat
 
     std::sort(out.begin(), out.end(), [](const ArtifactHit& a, const ArtifactHit& b) {
         if (a.bytes != b.bytes) return a.bytes > b.bytes;
-        return a.path.string() < b.path.string();
+        return hb::path_utf8(a.path) < hb::path_utf8(b.path);
     });
     return out;
 }
@@ -463,7 +479,7 @@ CleanupReport clean_target(const CleanupTarget& target, std::atomic<bool>* cance
         if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
             break;
         }
-        clean_dir(p, target.filename_prefix, report, cancel_flag);
+        clean_dir(p, target.filename_prefix, report, cancel_flag, target.min_age_hours);
     }
     return report;
 }

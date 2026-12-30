@@ -1,4 +1,5 @@
 #include "hb/log/log_reader.hpp"
+#include "hb/files.hpp"
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
 #include "hb/ui/screenshot.hpp"
@@ -577,7 +578,7 @@ int main(int argc, char** argv) {
             ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme), "%s", app.toast_msg.c_str());
         } else if (app.file.is_open()) {
             ImGui::TextDisabled("%s   |   %s   |   %zu lines   |   %zu bookmarks   |   F1 Shortcuts",
-                                app.file.path().filename().string().c_str(),
+                                hb::path_utf8(app.file.path().filename()).c_str(),
                                 format_size(app.file.file_size()).c_str(),
                                 app.file.line_count(), app.bookmarks.size());
         } else {

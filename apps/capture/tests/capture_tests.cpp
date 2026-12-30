@@ -37,6 +37,16 @@ int main() {
     CHECK(flat.width == img.width && flat.height == img.height);
     CHECK(flat.rgba != img.rgba);
 
+    // Blurred and pixelated areas stay covered after a crop
+    {
+        const std::vector<hb::capture::Annotation> hide = {{1, hb::capture::AnnotKind::Pixelate, 60, 40, 120, 80, 0xFFu, 2.0f, 1, ""}};
+        const auto covered = hb::capture::crop_image(hb::capture::flatten_annotations(img, hide), 60, 40, 60, 40);
+        auto moved = hide;
+        hb::capture::move_annotations(moved, -60, -40);
+        const auto cropped = hb::capture::flatten_annotations(hb::capture::crop_image(img, 60, 40, 60, 40), moved);
+        CHECK(!cropped.empty() && cropped.rgba == covered.rgba);
+    }
+
     // 3. Save PNG round-trip
     const auto out_png = std::filesystem::temp_directory_path() / "hb_capture_test.png";
     std::error_code ec;

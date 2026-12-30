@@ -1,3 +1,4 @@
+#include "hb/files.hpp"
 #include "hb/pdf/document.hpp"
 #include "hb/pdf/links.hpp"
 #include "hb/pdf/recovery.hpp"
@@ -45,8 +46,7 @@ std::filesystem::path fs_path_from_utf8(std::string_view s) {
 }
 
 std::string utf8(const std::filesystem::path& p) {
-    const auto s = p.u8string();
-    return {reinterpret_cast<const char*>(s.data()), s.size()};
+    return hb::path_utf8(p);
 }
 
 struct PendingPathPick {

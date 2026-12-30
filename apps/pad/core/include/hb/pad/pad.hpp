@@ -22,7 +22,14 @@ struct SearchHit {
 
 void ensure_default_snippets(const std::filesystem::path& data_dir);
 std::vector<NoteMeta> list_files(const std::filesystem::path& dir, std::string_view ext_filter = {});
-std::string load_text_file(const std::filesystem::path& path);
+std::string load_text_file(const std::filesystem::path& path); // empty if it cannot be read
+bool read_text_file(const std::filesystem::path& path, std::string& text, std::string* why_not = nullptr);
+
+// Where a note of this name belongs; characters Windows does not allow in file names become "_".
+std::filesystem::path note_path(const std::filesystem::path& dir, const std::string& name, std::string_view ext = ".md");
+
+// Saves text that may not replace `path` as "<name> (my changes)" next to it. Empty if that fails too.
+std::filesystem::path save_aside(const std::filesystem::path& path, std::string_view content);
 bool save_text_file(const std::filesystem::path& path, std::string_view content);
 bool delete_text_file(const std::filesystem::path& path);
 std::vector<NoteMeta> filter_notes(const std::vector<NoteMeta>& notes, std::string_view query);

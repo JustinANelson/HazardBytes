@@ -1,4 +1,5 @@
 #include "hb/pad/pad.hpp"
+#include "hb/files.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -51,8 +52,8 @@ std::vector<NoteMeta> list_files(const std::filesystem::path& dir, std::string_v
     const std::string ext_low = to_lower(ext_filter);
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec) || ec) continue;
-        if (!ext_low.empty() && to_lower(entry.path().extension().string()) != ext_low) continue;
-        out.push_back(NoteMeta{entry.path().stem().string(), entry.path()});
+        if (!ext_low.empty() && to_lower(hb::path_utf8(entry.path().extension())) != ext_low) continue;
+        out.push_back(NoteMeta{hb::path_utf8(entry.path().stem()), entry.path()});
     }
     std::sort(out.begin(), out.end(), [](const NoteMeta& a, const NoteMeta& b) {
         return to_lower(a.name) < to_lower(b.name);
@@ -60,12 +61,50 @@ std::vector<NoteMeta> list_files(const std::filesystem::path& dir, std::string_v
     return out;
 }
 
+bool read_text_file(const std::filesystem::path& path, std::string& text, std::string* why_not) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const auto size = in ? static_cast<std::streamoff>(in.tellg()) : std::streamoff{-1};
+    std::string body(static_cast<std::size_t>(std::max<std::streamoff>(size, 0)), '\0');
+    in.seekg(0);
+    if (size < 0 || (size > 0 && !in.read(body.data(), size))) {
+        if (why_not) *why_not = "it could not be read";
+        return false;
+    }
+    if (body.find('\0') != std::string::npos) { // UTF-16 or not text at all; the editor would cut it off there
+        if (why_not) *why_not = "it is not UTF-8 text";
+        return false;
+    }
+    text = std::move(body);
+    return true;
+}
+
 std::string load_text_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return {};
-    std::ostringstream oss;
-    oss << in.rdbuf();
-    return oss.str();
+    std::string text;
+    read_text_file(path, text);
+    return text;
+}
+
+std::filesystem::path note_path(const std::filesystem::path& dir, const std::string& name, std::string_view ext) {
+    std::string clean = name;
+    for (char& ch : clean) {
+        if (static_cast<unsigned char>(ch) < 32 || std::string_view("/\\:*?\"<>|").find(ch) != std::string_view::npos) ch = '_';
+    }
+    while (!clean.empty() && (clean.back() == ' ' || clean.back() == '.')) clean.pop_back(); // Windows drops these
+    if (clean.empty()) clean = "Note";
+    clean += ext;
+    return dir / std::filesystem::path(std::u8string(clean.begin(), clean.end()));
+}
+
+std::filesystem::path save_aside(const std::filesystem::path& path, std::string_view content) {
+    const std::string stem = hb::path_utf8(path.stem()) + " (my changes";
+    for (int n = 1; n < 1000; ++n) {
+        const auto copy = note_path(path.parent_path(), stem + (n == 1 ? ")" : " " + std::to_string(n) + ")"),
+                                    hb::path_utf8(path.extension()));
+        std::error_code ec;
+        if (std::filesystem::exists(copy, ec) || ec) continue;
+        return save_text_file(copy, content) ? copy : std::filesystem::path();
+    }
+    return {};
 }
 
 bool save_text_file(const std::filesystem::path& path, std::string_view content) {
@@ -303,13 +342,11 @@ bool rename_text_file(const std::filesystem::path& old_path,
                       const std::string& new_stem,
                       std::filesystem::path& out_new_path) {
     if (old_path.empty() || new_stem.empty()) return false;
-    std::string clean = new_stem;
-    for (char& ch : clean) {
-        if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|') {
-            ch = '_';
-        }
+    out_new_path = note_path(old_path.parent_path(), new_stem, hb::path_utf8(old_path.extension()));
+    std::error_code same_ec;
+    if (std::filesystem::exists(out_new_path, same_ec) && !std::filesystem::equivalent(old_path, out_new_path, same_ec)) {
+        return false; // rename() would replace that note
     }
-    out_new_path = old_path.parent_path() / (clean + old_path.extension().string());
     std::error_code ec;
     std::filesystem::rename(old_path, out_new_path, ec);
     return !ec;

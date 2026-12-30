@@ -1,4 +1,5 @@
 #include "hb/pad/pad.hpp"
+#include "hb/files.hpp"
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
 #include "hb/ui/platform.hpp"
@@ -96,6 +97,8 @@ std::size_t replace_all_case_sensitive(std::string& text, std::string_view needl
 
 struct EditorCbState {
     int cursor_pos = 0;
+    std::vector<char>* text = nullptr;
+    std::string insert; // put in at the cursor by the editor itself, which ignores outside changes while in use
 };
 
 struct PendingSavePick {
@@ -120,6 +123,15 @@ void SDLCALL on_html_save_picked(void* userdata, const char* const* filelist, in
 
 int editor_cursor_cb(ImGuiInputTextCallbackData* data) {
     auto* st = static_cast<EditorCbState*>(data->UserData);
+    if (st && data->EventFlag == ImGuiInputTextFlags_CallbackResize) { // notes can be any length
+        st->text->resize(static_cast<std::size_t>(data->BufSize) + st->text->size() / 2);
+        data->Buf = st->text->data();
+        return 0;
+    }
+    if (st && data->EventFlag == ImGuiInputTextFlags_CallbackAlways && !st->insert.empty()) {
+        data->InsertChars(data->CursorPos, st->insert.c_str());
+        st->insert.clear();
+    }
     if (st) st->cursor_pos = data->CursorPos;
     if (data->EventFlag == ImGuiInputTextFlags_CallbackCompletion) {
         data->InsertChars(data->CursorPos, "  ");
@@ -294,7 +306,8 @@ int main(int argc, char** argv) {
     bool has_disk_mtime = false;
     bool external_modified = false;
     std::vector<char> editor_buf(64 * 1024, '\0');
-    EditorCbState editor_cb{};
+    EditorCbState editor_cb{.text = &editor_buf};
+    bool editor_active = false;
     char search_buf[128]{};
     char new_name_buf[128]{};
     char find_buf[128]{};
@@ -317,18 +330,20 @@ int main(int argc, char** argv) {
     std::string toast;
 
     auto set_editor_text = [&](const std::string& body) {
-        std::fill(editor_buf.begin(), editor_buf.end(), '\0');
-        const std::size_t n = std::min(body.size(), editor_buf.size() - 1);
-        std::copy_n(body.data(), n, editor_buf.data());
+        editor_buf.assign(std::max<std::size_t>(64 * 1024, body.size() + body.size() / 2 + 1), '\0');
+        std::copy(body.begin(), body.end(), editor_buf.begin());
         tags_dirty = true;
     };
 
     auto insert_at_cursor = [&](std::string_view text) {
+        if (editor_active) {
+            editor_cb.insert += text;
+            return;
+        }
         std::string cur(editor_buf.data());
         const std::size_t pos = std::min<std::size_t>(
             editor_cb.cursor_pos >= 0 ? static_cast<std::size_t>(editor_cb.cursor_pos) : cur.size(),
             cur.size());
-        if (cur.size() + text.size() + 1 >= editor_buf.size()) return;
         cur.insert(pos, text);
         set_editor_text(cur);
         editor_cb.cursor_pos = static_cast<int>(pos + text.size());
@@ -336,39 +351,73 @@ int main(int argc, char** argv) {
         dirty_since = ImGui::GetTime();
     };
 
+    auto changed_on_disk = [&]() {
+        std::error_code ec;
+        const auto now = std::filesystem::last_write_time(active_path, ec);
+        return has_disk_mtime && !ec && now != active_disk_mtime;
+    };
+
     auto save_active = [&](bool silent = false) {
-        if (active_path.empty()) return;
-        if (hb::pad::save_text_file(active_path, editor_buf.data())) {
-            dirty = false;
-            external_modified = false;
-            std::error_code ec;
-            active_disk_mtime = std::filesystem::last_write_time(active_path, ec);
-            has_disk_mtime = !ec;
-            toast = silent ? ("Auto-saved " + active_path.filename().string() + ".")
-                           : ("Saved " + active_path.filename().string() + " (atomic).");
-        } else if (!silent) {
-            toast = "Save failed: " + active_path.filename().string();
+        if (active_path.empty()) return false;
+        if (external_modified || changed_on_disk()) { // the person decides which version stays
+            external_modified = true;
+            toast = "Not saved: another program changed this note. Choose Reload or Keep Mine.";
+            return false;
         }
+        const std::string name = hb::path_utf8(active_path.filename());
+        if (!hb::pad::save_text_file(active_path, editor_buf.data())) {
+            toast = "Could not save " + name + "! Trying again every few seconds.";
+            dirty_since = ImGui::GetTime() + 5.0;
+            return false;
+        }
+        dirty = false;
+        std::error_code ec;
+        active_disk_mtime = std::filesystem::last_write_time(active_path, ec);
+        has_disk_mtime = !ec;
+        toast = silent ? ("Auto-saved " + name + ".") : ("Saved " + name + " (atomic).");
+        return true;
+    };
+
+    // Before the text in the editor is replaced or the app closes: true once nothing typed can get lost.
+    auto put_away = [&]() {
+        if (!dirty || active_path.empty() || demo_verify || save_active(true)) return true;
+        const auto copy = hb::pad::save_aside(active_path, editor_buf.data());
+        if (copy.empty()) {
+            toast = "Your changes could not be saved, so this note stays open. Copy All still works.";
+            return false;
+        }
+        dirty = false;
+        notes = hb::pad::list_files(data_dir / "notes", ".md");
+        toast = "Your version was saved as " + hb::path_utf8(copy.filename()) + ".";
+        return true;
     };
 
     auto open_note = [&](const std::filesystem::path& p) {
-        if (dirty && !active_path.empty() && !demo_verify) save_active(true);
-        active_path = p;
-        set_editor_text(hb::pad::load_text_file(p));
+        const auto file = p; // `p` may belong to the list that put_away() renews
+        if (!put_away()) return;
+        std::string body, why;
+        if (!hb::pad::read_text_file(file, body, &why)) {
+            toast = "Cannot open " + hb::path_utf8(file.filename()) + ": " + why + ".";
+            return;
+        }
+        active_path = file;
+        set_editor_text(body);
         std::error_code ec;
-        active_disk_mtime = std::filesystem::last_write_time(p, ec);
+        active_disk_mtime = std::filesystem::last_write_time(file, ec);
         has_disk_mtime = !ec;
         external_modified = false;
         dirty = false;
     };
 
+    // Opens the note if there is one by that name, however it is capitalized.
     auto open_or_create_note_by_name = [&](const std::string& nm) {
         if (nm.empty()) return;
-        for (const auto& n : notes) {
-            if (n.name == nm) { open_note(n.path); return; }
+        const auto np = hb::pad::note_path(data_dir / "notes", nm);
+        std::error_code ec;
+        if (!std::filesystem::exists(np, ec) && !hb::pad::save_text_file(np, "# " + nm + "\n\n")) {
+            toast = "Could not create " + hb::path_utf8(np.filename()) + ".";
+            return;
         }
-        const auto np = data_dir / "notes" / (nm + ".md");
-        hb::pad::save_text_file(np, "# " + nm + "\n\n");
         notes = hb::pad::list_files(data_dir / "notes", ".md");
         open_note(np);
     };
@@ -405,6 +454,7 @@ int main(int argc, char** argv) {
         {"F1", "Show keyboard shortcuts"},
     };
 
+    bool close_refused = false;
     bool running = true, needs_redraw = true;
     int idle_frames = screenshot_path.empty() ? 2 : 6, frame_counter = 0;
 
@@ -419,13 +469,15 @@ int main(int argc, char** argv) {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
                 if (ev.type == SDL_EVENT_QUIT ||
                     (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && ev.window.windowID == SDL_GetWindowID(window))) {
-                    running = false;
+                    if (put_away() || close_refused) running = false;
+                    else {
+                        close_refused = true;
+                        toast = "Your changes could not be saved. Copy them with Copy All, or close again to lose them.";
+                    }
                 } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST && dirty && !demo_verify && !external_modified) {
                     save_active(true);
                 } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED && !active_path.empty() && has_disk_mtime && !demo_verify) {
-                    std::error_code ec;
-                    const auto cur_mt = std::filesystem::last_write_time(active_path, ec);
-                    if (!ec && cur_mt != active_disk_mtime) external_modified = true;
+                    if (changed_on_disk()) external_modified = true;
                 } else if (ev.type == SDL_EVENT_DISPLAY_CONTENT_SCALE_CHANGED ||
                            ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
                     hb::ui::handle_dpi_scale_change(window, 15.0f);
@@ -445,7 +497,7 @@ int main(int argc, char** argv) {
             if (html_pick.has_value) {
                 const std::string hp = std::move(html_pick.path);
                 html_pick.has_value = false;
-                toast = hb::pad::export_markdown_html(active_path.stem().string(), editor_buf.data(), hp)
+                toast = hb::pad::export_markdown_html(hb::path_utf8(active_path.stem()), editor_buf.data(), hp)
                             ? ("Exported HTML: " + hp)
                             : "HTML export failed.";
                 needs_redraw = true;
@@ -506,11 +558,13 @@ int main(int argc, char** argv) {
         ImGui::InputTextWithHint("##newname", "New note...", new_name_buf, sizeof(new_name_buf));
         ImGui::SameLine();
         if (ImGui::Button("New")) {
-            std::string nm = new_name_buf[0] != '\0' ? new_name_buf : ("Note_" + std::to_string(notes.size() + 1));
-            const auto np = data_dir / "notes" / (nm + ".md");
-            hb::pad::save_text_file(np, "# " + nm + "\n\n");
-            notes = hb::pad::list_files(data_dir / "notes", ".md");
-            open_note(np);
+            std::string nm = new_name_buf;
+            std::error_code ec;
+            for (std::size_t n = notes.size() + 1; nm.empty(); ++n) {
+                const std::string free_name = "Note_" + std::to_string(n);
+                if (!std::filesystem::exists(hb::pad::note_path(data_dir / "notes", free_name), ec)) nm = free_name;
+            }
+            open_or_create_note_by_name(nm);
             new_name_buf[0] = '\0';
         }
 
@@ -540,25 +594,33 @@ int main(int argc, char** argv) {
         ImGui::Separator();
         ImGui::TextDisabled("Notes (right-click)");
         for (const auto& n : hb::pad::filter_notes(notes, search_buf)) {
-            ImGui::PushID(n.path.string().c_str());
+            ImGui::PushID(hb::path_utf8(n.path).c_str());
             if (ImGui::Selectable(n.name.c_str(), n.path == active_path)) open_note(n.path);
             if (ImGui::BeginPopupContextItem("note_ctx")) {
                 if (ImGui::MenuItem("Rename...")) {
                     ctx_target_path = n.path;
-                    std::snprintf(rename_buf, sizeof(rename_buf), "%s", n.path.stem().string().c_str());
+                    std::snprintf(rename_buf, sizeof(rename_buf), "%s", hb::path_utf8(n.path.stem()).c_str());
                     open_rename_modal = true;
                 }
                 if (ImGui::MenuItem("Delete")) {
-                    if (hb::pad::delete_text_file(n.path)) {
+                    const auto gone = n.path;
+                    const std::string gone_name = n.name;
+                    std::string why;
+                    if (hb::ui::move_to_recycle_bin(gone, &why)) {
                         notes = hb::pad::list_files(data_dir / "notes", ".md");
-                        if (active_path == n.path) {
+                        if (active_path == gone) {
                             active_path.clear();
+                            dirty = external_modified = false;
                             if (!notes.empty()) open_note(notes.front().path);
                             else set_editor_text("");
                         }
                         tags_dirty = true;
-                        toast = "Deleted " + n.name;
+                        toast = "Moved " + gone_name + " to the Recycle Bin.";
+                        ImGui::EndPopup();
+                        ImGui::PopID();
+                        break; // the list just changed
                     }
+                    toast = "Could not delete " + gone_name + ": " + why;
                 }
                 ImGui::EndPopup();
             }
@@ -632,7 +694,7 @@ int main(int argc, char** argv) {
         hb::ui::same_line_wrap(92.0f, 6.0f);
         if (ImGui::Button("Export HTML") && !active_path.empty()) {
             static constexpr SDL_DialogFileFilter kHtml[] = {{"HTML Document", "html"}, {"All files", "*"}};
-            const std::string def = active_path.stem().string() + ".html";
+            const std::string def = hb::path_utf8(active_path.stem()) + ".html";
             hb::ui::show_save_dialog(on_html_save_picked, &html_pick, window, kHtml, 2, def.c_str());
         }
         hb::ui::same_line_wrap(98.0f, 6.0f);
@@ -645,13 +707,15 @@ int main(int argc, char** argv) {
             ImGui::TextUnformatted("Modified externally on disk:");
             ImGui::PopStyleColor();
             ImGui::SameLine();
-            if (hb::ui::compact_button("Reload")) open_note(active_path);
+            if (hb::ui::compact_button("Reload")) open_note(active_path); // keeps what was typed as a copy
             ImGui::SameLine();
             if (hb::ui::compact_button("Keep Mine")) {
                 std::error_code ec;
                 active_disk_mtime = std::filesystem::last_write_time(active_path, ec);
                 has_disk_mtime = !ec;
                 external_modified = false;
+                dirty = true;
+                dirty_since = ImGui::GetTime();
             }
         }
 
@@ -718,12 +782,13 @@ int main(int argc, char** argv) {
                 if (hb::ui::fonts().mono) ImGui::PushFont(hb::ui::fonts().mono);
                 if (ImGui::InputTextMultiline("##editor", editor_buf.data(), editor_buf.size(),
                                               ImVec2(-1.0f, -1.0f),
-                                              ImGuiInputTextFlags_CallbackAlways | ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_AllowTabInput,
+                                              ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_CallbackAlways | ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_AllowTabInput,
                                               editor_cursor_cb, &editor_cb)) {
                     dirty = true;
                     dirty_since = ImGui::GetTime();
                     tags_dirty = true;
                 }
+                editor_active = ImGui::IsItemActive();
                 if (hb::ui::fonts().mono) ImGui::PopFont();
 
                 ImGui::TableSetColumnIndex(1);
@@ -737,12 +802,13 @@ int main(int argc, char** argv) {
             if (hb::ui::fonts().mono) ImGui::PushFont(hb::ui::fonts().mono);
             if (ImGui::InputTextMultiline("##editor", editor_buf.data(), editor_buf.size(),
                                           ImVec2(-1.0f, -1.0f),
-                                          ImGuiInputTextFlags_CallbackAlways | ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_AllowTabInput,
+                                          ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_CallbackAlways | ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_AllowTabInput,
                                           editor_cursor_cb, &editor_cb)) {
                 dirty = true;
                 dirty_since = ImGui::GetTime();
                 tags_dirty = true;
             }
+            editor_active = ImGui::IsItemActive();
             if (hb::ui::fonts().mono) ImGui::PopFont();
         }
         ImGui::EndChild();
@@ -750,11 +816,11 @@ int main(int argc, char** argv) {
         ImGui::Separator();
         const std::string_view sv(editor_buf.data());
         ImGui::TextDisabled("%s  |  %zu words · %zu chars  |  ",
-                            active_path.filename().string().c_str(),
+                            hb::path_utf8(active_path.filename()).c_str(),
                             count_words(sv), sv.size());
         ImGui::SameLine();
         ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, dark), "%s",
-                           toast.empty() ? data_dir.string().c_str() : toast.c_str());
+                           toast.empty() ? hb::path_utf8(data_dir).c_str() : toast.c_str());
 
         if (open_rename_modal) {
             ImGui::OpenPopup("Rename Note");
@@ -769,10 +835,10 @@ int main(int argc, char** argv) {
                 if (hb::pad::rename_text_file(ctx_target_path, rename_buf, new_p)) {
                     if (active_path == ctx_target_path) active_path = new_p;
                     notes = hb::pad::list_files(data_dir / "notes", ".md");
-                    toast = "Renamed to " + new_p.filename().string();
+                    toast = "Renamed to " + hb::path_utf8(new_p.filename());
                     ImGui::CloseCurrentPopup();
                 } else {
-                    toast = "Rename failed (name exists or invalid).";
+                    toast = "Not renamed: there is already a note with that name, or it is not allowed.";
                 }
             }
             ImGui::SameLine();
@@ -824,7 +890,6 @@ int main(int argc, char** argv) {
         if (screenshot_path.empty()) SDL_RenderPresent(renderer);
     }
 
-    if (dirty && !active_path.empty() && !demo_verify) save_active(true);
     if (screenshot_path.empty()) {
         prefs.set_bool("dark_theme", dark);
         prefs.set_bool("show_preview", show_preview);

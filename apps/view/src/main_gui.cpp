@@ -1,4 +1,5 @@
 #include "hb/view/viewer.hpp"
+#include "hb/files.hpp"
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
 #include "hb/ui/platform.hpp"
@@ -201,8 +202,8 @@ int main(int argc, char** argv) {
             loaded = hb::view::load_image_rgba(p, true);
         }
         if (loaded.empty()) {
-            toast = "Failed to load: " + p.filename().string();
-            return;
+            toast = "Failed to load: " + hb::path_utf8(p.filename());
+            return false;
         }
         cur_img = std::move(loaded);
         set_current_tex();
@@ -211,14 +212,21 @@ int main(int argc, char** argv) {
         } else if (cur_idx >= 0 && cur_idx + 1 < static_cast<int>(siblings.size())) {
             prefetcher.request(siblings[static_cast<std::size_t>(cur_idx + 1)]);
         }
-        toast = p.filename().string();
+        toast = hb::path_utf8(p.filename());
+        return true;
     };
 
     auto step_image = [&](int delta) {
         if (siblings.empty() || cur_idx < 0) return;
         const int n = static_cast<int>(siblings.size());
-        cur_idx = (cur_idx + delta + n) % n;
-        load_path(siblings[static_cast<std::size_t>(cur_idx)], false);
+        // Pictures that cannot be read are passed over, so the one on screen is always the current one.
+        std::string unreadable;
+        for (int step = 0; step < n; ++step) {
+            cur_idx = (cur_idx + delta + n) % n;
+            if (load_path(siblings[static_cast<std::size_t>(cur_idx)], false)) break;
+            unreadable = toast;
+        }
+        if (!unreadable.empty()) toast = unreadable + " (passed over)";
     };
 
     if (!open_arg.empty()) {
@@ -355,7 +363,7 @@ int main(int argc, char** argv) {
                 if (cmp_tex) SDL_DestroyTexture(cmp_tex);
                 cmp_tex = upload_texture(renderer, cmp_img);
                 compare_mode = (cmp_tex != nullptr);
-                toast = "Pinned " + cmp_img.info.path.filename().string() + " for side-by-side compare.";
+                toast = "Pinned " + hb::path_utf8(cmp_img.info.path.filename()) + " for side-by-side compare.";
             } else {
                 compare_mode = false;
                 if (cmp_tex) { SDL_DestroyTexture(cmp_tex); cmp_tex = nullptr; }
@@ -459,7 +467,7 @@ int main(int argc, char** argv) {
             ImGui::Separator();
             if (!cur_img.empty()) {
                 ImGui::TextDisabled("File");
-                ImGui::TextWrapped("%s", cur_img.info.path.filename().string().c_str());
+                ImGui::TextWrapped("%s", hb::path_utf8(cur_img.info.path.filename()).c_str());
                 ImGui::Spacing();
                 ImGui::TextDisabled("Format");
                 ImGui::TextUnformatted(cur_img.info.format_name.c_str());
@@ -492,21 +500,20 @@ int main(int argc, char** argv) {
             open_recycle_modal = false;
         }
         if (ImGui::BeginPopupModal("ConfirmRecycleImg", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::Text("Move %s to the Recycle Bin?", cur_img.info.path.filename().string().c_str());
+            ImGui::Text("Move %s to the Recycle Bin?", hb::path_utf8(cur_img.info.path.filename()).c_str());
             if (ImGui::Button("Recycle", ImVec2(100, 0))) {
                 std::string err;
-                const std::string rp = cur_img.info.path.string();
-                if (hb::ui::move_to_recycle_bin(rp, &err)) {
-                    if (cur_idx >= 0 && cur_idx < static_cast<int>(siblings.size())) {
-                        siblings.erase(siblings.begin() + cur_idx);
-                        if (!siblings.empty()) {
-                            cur_idx = std::min(cur_idx, static_cast<int>(siblings.size()) - 1);
-                            load_path(siblings[static_cast<std::size_t>(cur_idx)], false);
-                        } else {
-                            cur_img = {};
-                            if (cur_tex) { SDL_DestroyTexture(cur_tex); cur_tex = nullptr; }
-                            cur_idx = -1;
-                        }
+                const auto gone = cur_img.info.path;
+                if (hb::ui::move_to_recycle_bin(gone, &err)) {
+                    std::erase(siblings, gone);
+                    cur_img = {};
+                    if (cur_tex) { SDL_DestroyTexture(cur_tex); cur_tex = nullptr; }
+                    if (siblings.empty() || cur_idx < 0) {
+                        cur_idx = -1;
+                    } else { // on to the picture that followed it
+                        const int n = static_cast<int>(siblings.size());
+                        cur_idx = (cur_idx - 1 + n) % n;
+                        step_image(+1);
                     }
                     toast = "Recycled image.";
                 } else {

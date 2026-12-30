@@ -1,4 +1,5 @@
 #include "hb/disk/analysis.hpp"
+#include "hb/files.hpp"
 #include "hb/disk/cleanup.hpp"
 #include "hb/disk/scanner.hpp"
 #include "hb/disk/startup.hpp"
@@ -104,7 +105,7 @@ std::string serialize_custom_tools(const std::vector<CustomTool>& tools) {
         for (char& c : safe_name) if (c == '|' || c == ';') c = '_';
         out += safe_name;
         out.push_back('|');
-        out += tools[i].path.string();
+        out += hb::path_utf8(tools[i].path);
     }
     return out;
 }
@@ -516,7 +517,7 @@ int main(int argc, char** argv) {
     app.exe_dir = hb::get_executable_dir();
     app.catalog = hb::toolbox::default_catalog();
     app.recommended = hb::toolbox::default_recommended_apps();
-    const std::filesystem::path self_exe = (argc > 0 && argv[0]) ? fs_path_from_utf8(argv[0]) : (app.exe_dir / "hb_toolbox.exe");
+    const std::filesystem::path self_exe = hb::get_executable_path();
     hb::toolbox::cleanup_stale_old_binary(self_exe);
 
     const auto prefs_path = hb::resolve_config_dir("Toolbox", app.portable) / "prefs.ini";
@@ -647,7 +648,7 @@ int main(int argc, char** argv) {
             needs_redraw = true;
         }
         if (std::string kit_dir = take_pick(app.usb_kit_pick); !kit_dir.empty()) {
-            const std::filesystem::path self_exe = argv[0] ? fs_path_from_utf8(argv[0]) : (app.exe_dir / "hb_toolbox.exe");
+            const std::filesystem::path self_exe = hb::get_executable_path();
             const std::filesystem::path dst_kit = fs_path_from_utf8(kit_dir);
             auto r = hb::toolbox::export_offline_usb_kit(
                 app.catalog, self_exe, app.exe_dir, app.portable, app.custom_repo_dir, dst_kit);
@@ -670,8 +671,8 @@ int main(int argc, char** argv) {
         }
         if (std::string tool_path = take_pick(app.custom_tool_pick); !tool_path.empty()) {
             const auto tp = fs_path_from_utf8(tool_path);
-            app.custom_tools.push_back(CustomTool{tp.stem().string(), tp});
-            app.show_toast("Added custom tool: " + tp.stem().string());
+            app.custom_tools.push_back(CustomTool{hb::path_utf8(tp.stem()), tp});
+            app.show_toast("Added custom tool: " + hb::path_utf8(tp.stem()));
             needs_redraw = true;
         }
         if (std::string rec_path = take_pick(app.rec_locate_pick); !rec_path.empty()) {
@@ -829,11 +830,11 @@ int main(int argc, char** argv) {
                 ImGui::SameLine();
                 if (ImGui::Button("Pick Repo Folder...")) {
                     SDL_ShowOpenFolderDialog(on_path_picked, &app.repo_pick, window,
-                                             app.custom_repo_dir.empty() ? nullptr : app.custom_repo_dir.string().c_str(), false);
+                                             app.custom_repo_dir.empty() ? nullptr : hb::path_utf8(app.custom_repo_dir).c_str(), false);
                 }
                 if (!app.custom_repo_dir.empty()) {
                     ImGui::SameLine();
-                    ImGui::TextUnformatted(app.custom_repo_dir.string().c_str());
+                    ImGui::TextUnformatted(hb::path_utf8(app.custom_repo_dir).c_str());
                     ImGui::SameLine();
                     if (hb::ui::compact_button("Clear")) app.custom_repo_dir.clear();
                 }
@@ -984,8 +985,8 @@ int main(int argc, char** argv) {
                         if (f.mono) ImGui::PushFont(f.mono);
                         if (has_local) {
                             ImGui::TextColored(hb::ui::muted_fg(app.dark_theme), "%s  v%s",
-                                               local_exe.filename().string().c_str(), detected_ver.c_str());
-                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", local_exe.string().c_str());
+                                               hb::path_utf8(local_exe.filename()).c_str(), detected_ver.c_str());
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hb::path_utf8(local_exe).c_str());
                         } else {
                             ImGui::TextDisabled("%s  v%s", entry.exe_name.c_str(), detected_ver.c_str());
                         }
@@ -1070,7 +1071,7 @@ int main(int argc, char** argv) {
                                 if (hb::ui::compact_button("x")) remove_idx = ci;
                                 ImGui::SameLine(0.0f, 6.0f);
                                 ImGui::TextUnformatted(ct.name.c_str());
-                                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", ct.path.string().c_str());
+                                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hb::path_utf8(ct.path).c_str());
                                 ImGui::PopID();
                             }
                             ImGui::EndChild();
@@ -1326,7 +1327,7 @@ int main(int argc, char** argv) {
                         hb::ui::draw_badge(found ? "READY" : "NOT FOUND",
                                            found ? hb::ui::ok_fg(app.dark_theme) : hb::ui::muted_fg(app.dark_theme),
                                            app.dark_theme);
-                        if (found && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", det.string().c_str());
+                        if (found && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hb::path_utf8(det).c_str());
 
                         ImGui::TableSetColumnIndex(3);
                         ImGui::TextWrapped("%s", rec.why.c_str());
@@ -1450,7 +1451,7 @@ int main(int argc, char** argv) {
                 ImGui::EndDisabled();
             }
             for (const auto& ct : app.custom_tools) {
-                std::string hay = ct.name + " " + ct.path.filename().string();
+                std::string hay = ct.name + " " + hb::path_utf8(ct.path.filename());
                 for (char& c : hay) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                 if (!q.empty() && hay.find(q) == std::string::npos) continue;
                 const std::string lbl = "[Custom] " + ct.name;
@@ -1465,7 +1466,7 @@ int main(int argc, char** argv) {
                 const auto& det = app.rec_detected[ri];
                 if (det.empty()) continue;
                 const auto& rec = app.recommended[ri];
-                std::string hay = rec.name + " " + rec.category + " " + det.filename().string();
+                std::string hay = rec.name + " " + rec.category + " " + hb::path_utf8(det.filename());
                 for (char& c : hay) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                 if (!q.empty() && hay.find(q) == std::string::npos) continue;
                 const std::string lbl = "[Rec] " + rec.name;
@@ -1520,7 +1521,7 @@ int main(int argc, char** argv) {
             std::string links;
             for (const auto& [id, p] : app.rec_links) {
                 if (!links.empty()) links.push_back('|');
-                links += id + "=" + p.string();
+                links += id + "=" + hb::path_utf8(p);
             }
             prefs.set_string("recommended_links", links);
         }

@@ -17,7 +17,9 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <mutex>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -184,7 +186,9 @@ int main(int argc, char** argv) {
     float drag_x0 = 0, drag_y0 = 0, drag_x1 = 0, drag_y1 = 0;
     std::string toast = "Click Region Snip, Full Screen, or From Clipboard - annotate, redact & copy offline.";
 
+    bool unsaved = false;
     auto push_undo = [&]() {
+        unsaved = true;
         undo_stack.push_back(annots);
         if (undo_stack.size() > 40) undo_stack.erase(undo_stack.begin());
         redo_stack.clear();
@@ -244,6 +248,13 @@ int main(int argc, char** argv) {
         {"F1", "Show keyboard shortcuts"},
     };
 
+    // Marks that were neither copied nor saved are only thrown away after asking.
+    std::function<void()> ask_discard, discard_action;
+    auto replacing = [&](std::function<void()> action) {
+        if (unsaved && !annots.empty()) ask_discard = std::move(action);
+        else action();
+    };
+
     bool running = true, needs_redraw = true;
     int idle_frames = screenshot_path.empty() ? 2 : 6, frame_counter = 0;
 
@@ -257,7 +268,8 @@ int main(int argc, char** argv) {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
                 if (ev.type == SDL_EVENT_QUIT ||
                     (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && ev.window.windowID == SDL_GetWindowID(window))) {
-                    running = false;
+                    if (screenshot_path.empty()) replacing([&] { running = false; });
+                    else running = false;
                 } else if (ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
                     hb::ui::handle_dpi_scale_change(window, 15.0f);
                 }
@@ -272,9 +284,12 @@ int main(int argc, char** argv) {
             if (save_pick.has_value) {
                 const std::string sp = std::move(save_pick.path);
                 save_pick.has_value = false;
-                toast = hb::capture::save_capture_png(base_img, annots, sp)
-                            ? ("Saved PNG: " + sp)
-                            : "Save PNG failed.";
+                if (hb::capture::save_capture_png(base_img, annots, sp)) {
+                    toast = "Saved PNG: " + sp;
+                    unsaved = false;
+                } else {
+                    toast = "Save PNG failed.";
+                }
                 needs_redraw = true;
             }
         }
@@ -304,7 +319,9 @@ int main(int argc, char** argv) {
             }
             if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C) && !base_img.empty()) {
                 const auto flat = hb::capture::flatten_annotations(base_img, annots);
-                toast = hb::capture::copy_image_to_clipboard(flat) ? "Copied annotated image to clipboard!" : "Clipboard copy failed.";
+                const bool copied = hb::capture::copy_image_to_clipboard(flat);
+                toast = copied ? "Copied annotated image to clipboard!" : "Clipboard copy failed.";
+                if (copied) unsaved = false;
             }
             if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S) && !base_img.empty()) {
                 static constexpr SDL_DialogFileFilter kPng[] = {{"PNG Image", "png"}, {"All files", "*"}};
@@ -327,15 +344,15 @@ int main(int argc, char** argv) {
         // Row 1: Capture & Output actions
         ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
-        if (ImGui::Button("Region Snip")) do_capture(true);
+        if (ImGui::Button("Region Snip")) replacing([&] { do_capture(true); });
         ImGui::PopStyleColor(2);
         hb::ui::same_line_wrap(92.0f, 6.0f);
-        if (ImGui::Button("Full Screen")) do_capture(false);
+        if (ImGui::Button("Full Screen")) replacing([&] { do_capture(false); });
         hb::ui::same_line_wrap(70.0f, 6.0f);
         ImGui::SetNextItemWidth(58.0f);
         ImGui::Combo("##delay", &delay_idx, kDelayLabels, 3);
         hb::ui::same_line_wrap(112.0f, 6.0f);
-        if (ImGui::Button("From Clipboard")) {
+        if (ImGui::Button("From Clipboard")) replacing([&] {
             hb::capture::CaptureImage cb;
             if (hb::capture::read_image_from_clipboard(cb)) {
                 base_img = std::move(cb);
@@ -345,12 +362,14 @@ int main(int argc, char** argv) {
             } else {
                 toast = "No image found in clipboard.";
             }
-        }
+        });
         hb::ui::same_line_wrap(100.0f, 6.0f);
         ImGui::BeginDisabled(base_img.empty());
         if (ImGui::Button("Copy (Ctrl+C)")) {
             const auto flat = hb::capture::flatten_annotations(base_img, annots);
-            toast = hb::capture::copy_image_to_clipboard(flat) ? "Copied image to clipboard!" : "Clipboard copy failed.";
+            const bool copied = hb::capture::copy_image_to_clipboard(flat);
+            toast = copied ? "Copied image to clipboard!" : "Clipboard copy failed.";
+            if (copied) unsaved = false;
         }
         hb::ui::same_line_wrap(88.0f, 6.0f);
         if (ImGui::Button("Save PNG")) {
@@ -512,7 +531,10 @@ int main(int argc, char** argv) {
                     if (tool == CapTool::Crop && (rx1 - rx0) >= 8.0f && (ry1 - ry0) >= 8.0f) {
                         base_img = hb::capture::crop_image(base_img, static_cast<int>(rx0), static_cast<int>(ry0),
                                                            static_cast<int>(rx1 - rx0), static_cast<int>(ry1 - ry0));
-                        annots.clear(); undo_stack.clear(); redo_stack.clear(); next_step = 1;
+                        // The marks stay where they were on the picture. Dropping them would uncover whatever
+                        // was blurred or pixelated.
+                        hb::capture::move_annotations(annots, -std::floor(rx0), -std::floor(ry0));
+                        undo_stack.clear(); redo_stack.clear();
                         tex_dirty = true; fit_pending = true; tool = CapTool::Arrow;
                         toast = "Cropped to " + std::to_string(base_img.width) + "x" + std::to_string(base_img.height);
                     } else if (std::hypot(drag_x1 - drag_x0, drag_y1 - drag_y0) >= 4.0f) {
@@ -536,6 +558,22 @@ int main(int argc, char** argv) {
                             base_img.width, base_img.height, static_cast<int>(zoom * 100.0f), annots.size());
         ImGui::SameLine();
         ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, dark), "%s", toast.c_str());
+
+        if (ask_discard) {
+            discard_action = std::exchange(ask_discard, nullptr);
+            ImGui::OpenPopup("Discard marks?");
+        }
+        if (ImGui::BeginPopupModal("Discard marks?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("The marks on this picture were not saved or copied.");
+            ImGui::Spacing();
+            if (ImGui::Button("Discard them", ImVec2(130, 0))) {
+                ImGui::CloseCurrentPopup();
+                std::exchange(discard_action, nullptr)();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Keep working", ImVec2(130, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
 
         hb::ui::draw_shortcuts_modal(open_shortcuts, "Capture", kShortcuts, std::size(kShortcuts));
         ImGui::End();

@@ -44,7 +44,7 @@ struct HealthResult {
 std::string make_entry_id();
 
 bool save_deck(const std::filesystem::path& path, const std::vector<DeckEntry>& entries);
-std::vector<DeckEntry> load_deck(const std::filesystem::path& path);
+std::vector<DeckEntry> load_deck(const std::filesystem::path& path, bool* unreadable = nullptr);
 
 std::vector<DeckEntry> import_ssh_config(const std::filesystem::path& path);
 std::vector<DeckEntry> import_net_scan_csv(const std::filesystem::path& path);

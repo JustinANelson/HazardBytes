@@ -383,6 +383,15 @@ bool read_image_from_clipboard(CaptureImage& out_img) {
 #endif
 }
 
+void move_annotations(std::vector<Annotation>& annots, float dx, float dy) {
+    for (auto& a : annots) {
+        a.x0 += dx;
+        a.x1 += dx;
+        a.y0 += dy;
+        a.y1 += dy;
+    }
+}
+
 CaptureImage flatten_annotations(const CaptureImage& base, const std::vector<Annotation>& annots) {
     CaptureImage out = base;
     if (out.empty()) return out;

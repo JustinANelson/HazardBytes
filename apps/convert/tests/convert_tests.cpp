@@ -199,6 +199,46 @@ int main() {
         CHECK(px[0] == px[1] && px[1] == px[2]);
     }
 
+    // One batch never replaces its own source pictures or its own results
+    {
+        const auto dir = tmp / "clash";
+        std::filesystem::create_directories(dir / "other", ec);
+        const std::vector<std::uint8_t> red(16 * 16 * 4, 200);
+        const std::vector<std::filesystem::path> in = {dir / "a.png", dir / "other" / "A.png", dir / "a_hb.png"};
+        for (const auto& p : in) CHECK(hb::write_rgba_png(p, 16, 16, red.data()));
+        const auto original = std::filesystem::file_size(in[2], ec);
+        hb::convert::ConvertOptions o{};
+        o.format = hb::convert::OutputFormat::Png;
+        o.preserve_subfolders = false;
+        o.taken = std::make_shared<hb::convert::OutputNames>();
+        for (const auto& p : in) o.taken->claim(p);
+        const auto a = hb::convert::convert_image(in[0], dir, o);
+        const auto b = hb::convert::convert_image(in[1], dir, o);
+        CHECK(a.ok && b.ok);
+        CHECK(a.dst.filename() == "a_hb (1).png"); // a_hb.png is itself a source
+        CHECK(b.dst.filename() == "A_hb (2).png");
+        CHECK(std::filesystem::file_size(in[2], ec) == original);
+
+        // Even alone, with "Overwrite", a picture does not replace its own source
+        hb::convert::ConvertOptions same{};
+        same.format = hb::convert::OutputFormat::Png;
+        same.name_template = "{name}";
+        const auto c = hb::convert::convert_image(in[0], {}, same);
+        CHECK(c.ok && c.dst.filename() == "a (1).png");
+
+        // A result from an earlier run may be replaced, and no temporary files stay behind
+        const auto d = hb::convert::convert_image(in[1], tmp / "out2", {});
+        const auto e = hb::convert::convert_image(in[1], tmp / "out2", {});
+        CHECK(d.ok && e.ok && d.dst == e.dst);
+        for (const auto& f : std::filesystem::recursive_directory_iterator(tmp)) CHECK(f.path().extension() != ".part");
+
+        // Names outside the Windows code page
+        const auto uni = dir / L"Pl\u00e4ne \u65e5\u672c.png";
+        CHECK(hb::write_rgba_png(uni, 16, 16, red.data()));
+        const auto u = hb::convert::convert_image(uni, {}, {});
+        CHECK(u.ok && u.dst.filename() == L"Pl\u00e4ne \u65e5\u672c_hb.jpg" && std::filesystem::exists(u.dst, ec));
+    }
+
     std::filesystem::remove_all(tmp, ec);
     std::cout << "All hb_convert_tests passed.\n";
     return 0;

@@ -1,4 +1,5 @@
 #include "hb/deck/deck.hpp"
+#include "hb/files.hpp"
 #include "hb/net/net.hpp"
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
@@ -21,6 +22,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <chrono>
+#include <future>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -175,10 +178,13 @@ struct DeckApp {
     std::filesystem::path deck_path;
 
     std::vector<hb::deck::DeckEntry> entries;
+    bool unreadable = false;  // the list exists but could not be read, so it must not be replaced
+    std::string save_problem; // stays on screen until a save works
     std::mutex health_mutex;
     std::unordered_map<std::string, hb::deck::HealthResult> health_map;
     std::atomic<bool> check_running{false};
     std::thread check_thread;
+    std::vector<std::future<void>> single_checks;
 
     std::string selected_group = "All";
     std::string selected_id;
@@ -200,9 +206,14 @@ struct DeckApp {
         toast_until = ImGui::GetTime() + secs;
     }
 
-    void persist() const {
-        if (!demo_mode && !deck_path.empty()) {
-            hb::deck::save_deck(deck_path, entries);
+    void persist() {
+        if (demo_mode || deck_path.empty()) return;
+        if (unreadable) {
+            save_problem = "Not saved: " + hb::path_utf8(deck_path) + " could not be read when Deck started. Restart Deck.";
+        } else if (!hb::deck::save_deck(deck_path, entries)) {
+            save_problem = "Your changes could not be saved to " + hb::path_utf8(deck_path) + ".";
+        } else {
+            save_problem.clear();
         }
     }
 
@@ -247,18 +258,20 @@ struct DeckApp {
             std::lock_guard<std::mutex> lock(health_mutex);
             health_map[e.id] = {hb::deck::HealthState::Checking, -1, "Checking..."};
         }
-        std::thread([this, e]() {
+        single_checks.push_back(std::async(std::launch::async, [this, e]() {
             const auto r = hb::deck::check_entry_health(e, 700);
             {
                 std::lock_guard<std::mutex> lock(health_mutex);
                 health_map[e.id] = r;
             }
             wake_ui();
-        }).detach();
+        }));
+        std::erase_if(single_checks, [](const auto& c) { return c.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
     }
 
     void join_threads() {
         if (check_thread.joinable()) check_thread.join();
+        single_checks.clear(); // waits for them
     }
 
     void populate_demo() {
@@ -351,7 +364,8 @@ int main(int argc, char** argv) {
     if (app.demo_mode) {
         app.populate_demo();
     } else {
-        app.entries = hb::deck::load_deck(app.deck_path);
+        app.entries = hb::deck::load_deck(app.deck_path, &app.unreadable);
+        if (app.unreadable) app.save_problem = "Your list could not be read: " + hb::path_utf8(app.deck_path) + ". Restart Deck to try again.";
         if (!app.entries.empty()) app.selected_id = app.entries[0].id;
     }
 
@@ -486,12 +500,12 @@ int main(int argc, char** argv) {
 
         hb::ui::same_line_wrap(148.0f, 6.0f);
         if (ImGui::Button("Import ~/.ssh/config")) {
-            const char* home = std::getenv("USERPROFILE");
-            if (home && home[0]) {
-                const auto ssh_cfg = std::filesystem::path(home) / ".ssh" / "config";
+            const auto home = hb::env_path("USERPROFILE");
+            if (!home.empty()) {
+                const auto ssh_cfg = home / ".ssh" / "config";
                 auto imported = hb::deck::import_ssh_config(ssh_cfg);
                 if (imported.empty()) {
-                    app.show_toast("No hosts found in " + ssh_cfg.string());
+                    app.show_toast("No hosts found in " + hb::path_utf8(ssh_cfg));
                 } else {
                     const std::size_t n = imported.size();
                     for (auto& e : imported) app.entries.push_back(std::move(e));
@@ -847,7 +861,9 @@ int main(int argc, char** argv) {
 
         // Bottom status bar
         ImGui::Separator();
-        if (!app.toast_msg.empty() && ImGui::GetTime() < app.toast_until) {
+        if (!app.save_problem.empty()) {
+            ImGui::TextColored(hb::ui::err_fg(app.dark_theme), "%s", app.save_problem.c_str());
+        } else if (!app.toast_msg.empty() && ImGui::GetTime() < app.toast_until) {
             ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme), "%s", app.toast_msg.c_str());
         } else {
             ImGui::TextDisabled("Entries: %zu   |   Git-friendly deck.ini   |   F5 Check All   |   Ctrl+N Add   |   F1 Shortcuts",

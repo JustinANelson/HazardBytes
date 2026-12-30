@@ -25,6 +25,7 @@ struct CleanupTarget {
     CleanupCategory category = CleanupCategory::WindowsTemp;
     std::vector<std::filesystem::path> paths;
     std::string filename_prefix; // Optional prefix filter (e.g. "thumbcache_")
+    int min_age_hours = 0;       // Newer files are left alone: a running installer may still need them
     bool default_selected = false;
     bool is_recycle_bin = false;
 
@@ -52,6 +53,9 @@ struct ArtifactHit {
 };
 
 const char* cleanup_category_name(CleanupCategory cat);
+// %TEMP% can be set to anything. It is only offered for cleaning when a folder in it is called Temp or Tmp.
+bool looks_like_temp_folder(const std::filesystem::path& p);
+
 std::vector<CleanupTarget> discover_cleanup_targets();
 void analyze_cleanup_targets(std::vector<CleanupTarget>& targets, std::atomic<bool>* cancel_flag = nullptr);
 std::vector<CleanupFilePreview> preview_cleanup_target(const CleanupTarget& target, std::size_t limit = 25);

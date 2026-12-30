@@ -42,6 +42,8 @@ public:
 private:
     std::uint64_t query_disk_size() const;
     bool read_at(std::uint64_t offset, std::uint8_t* dst, std::size_t count, std::size_t& bytes_read) const;
+    std::vector<std::uint8_t> read_first_bytes() const;
+    std::vector<std::uint8_t> first_bytes_;
     void index_from(std::uint64_t start_offset, bool reset);
 
     std::filesystem::path path_;

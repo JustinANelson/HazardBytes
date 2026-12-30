@@ -1,4 +1,5 @@
 #include "hb/convert/converter.hpp"
+#include "hb/files.hpp"
 #include "hb/fs_links.hpp"
 #include "hb/image_io.hpp"
 
@@ -12,6 +13,8 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <sstream>
+#include <cwctype>
 #include <fstream>
 #include <vector>
 
@@ -19,9 +22,9 @@ namespace hb::convert {
 namespace {
 
 void write_stream_cb(void* ctx, void* data, int size) {
-    auto* out = static_cast<std::ofstream*>(ctx);
+    auto* out = static_cast<std::string*>(ctx);
     if (out != nullptr && data != nullptr && size > 0) {
-        out->write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+        out->append(static_cast<const char*>(data), static_cast<std::size_t>(size));
     }
 }
 
@@ -330,6 +333,10 @@ void apply_pixel_adjustments_rgba(std::vector<std::uint8_t>& rgba, int& w, int& 
     }
 }
 
+static std::filesystem::path utf8_path(const std::string& s) {
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
 std::filesystem::path resolve_output_path(const std::filesystem::path& src,
                                           const std::filesystem::path& out_dir,
                                           const ConvertOptions& opts,
@@ -341,34 +348,48 @@ std::filesystem::path resolve_output_path(const std::filesystem::path& src,
     if (!out_dir.empty() && opts.preserve_subfolders && !opts.base_input_root.empty()) {
         std::error_code ec;
         const auto rel = std::filesystem::relative(src.parent_path(), opts.base_input_root, ec);
-        if (!ec && !rel.empty() && rel != "." && rel.string().rfind("..", 0) != 0) {
+        if (!ec && !rel.empty() && rel != "." && *rel.begin() != "..") {
             target_dir = out_dir / rel;
         }
     }
     std::error_code ec;
     std::filesystem::create_directories(target_dir, ec);
 
-    std::filesystem::path dst = target_dir / (out_stem + ext);
-    if (std::filesystem::exists(dst, ec) && !ec) {
-        if (opts.conflict_action == ConflictAction::Skip) {
-            out_skip = true;
-            return dst;
-        }
-        if (opts.conflict_action == ConflictAction::AutoRename) {
-            for (int n = 1; n < 10000; ++n) {
-                const auto cand = target_dir / (out_stem + " (" + std::to_string(n) + ")" + ext);
-                if (!std::filesystem::exists(cand, ec)) {
-                    dst = cand;
-                    break;
-                }
-            }
-        }
+    // The user's "If exists" choice covers files from earlier. A source picture, or something this same
+    // batch has just written, is never replaced: a.png and a.jpg would otherwise end up as one a_hb.jpg.
+    const auto name = [&](int n) {
+        return target_dir / utf8_path(out_stem + (n == 0 ? "" : " (" + std::to_string(n) + ")") + ext);
+    };
+    std::filesystem::path dst = name(0);
+    const bool there = std::filesystem::exists(dst, ec) && !ec;
+    if (opts.rename_only && dst == src) return dst; // keeps its name
+    if (there && opts.conflict_action == ConflictAction::Skip) {
+        out_skip = true;
+        return dst;
     }
+    std::error_code same_ec;
+    const bool is_source = there && std::filesystem::equivalent(dst, src, same_ec) && !same_ec;
+    const bool may_replace = !there || (opts.conflict_action == ConflictAction::Overwrite && !is_source);
+    if (may_replace && (opts.taken == nullptr || opts.taken->claim(dst))) return dst;
+    for (int n = 1; n < 100000; ++n) {
+        dst = name(n);
+        if (!std::filesystem::exists(dst, ec) && !ec && (opts.taken == nullptr || opts.taken->claim(dst))) return dst;
+    }
+    out_skip = true;
     return dst;
 }
 
+bool OutputNames::claim(const std::filesystem::path& p) {
+    std::error_code ec;
+    const auto full = std::filesystem::absolute(p, ec);
+    std::wstring key = (ec ? p : full).lexically_normal().make_preferred().wstring();
+    for (auto& ch : key) ch = static_cast<wchar_t>(std::towlower(static_cast<std::wint_t>(ch)));
+    std::lock_guard<std::mutex> lock(mutex_);
+    return names_.insert(std::move(key)).second;
+}
+
 static bool is_supported_ext(const std::filesystem::path& p) {
-    std::string ext = p.extension().string();
+    std::string ext = hb::path_utf8(p.extension());
     for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp";
 }
@@ -547,9 +568,9 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
 
     // FastStone-style Rename-Only mode: bypasses pixel decode/re-encode completely
     if (opts.rename_only) {
-        const std::string out_stem = format_output_stem_ex(opts, src.stem().string(), 0, 0, opts.seq_index);
+        const std::string out_stem = format_output_stem_ex(opts, hb::path_utf8(src.stem()), 0, 0, opts.seq_index);
         bool should_skip = false;
-        res.dst = resolve_output_path(src, out_dir, opts, out_stem, src.extension().string(), should_skip);
+        res.dst = resolve_output_path(src, out_dir, opts, out_stem, hb::path_utf8(src.extension()), should_skip);
         if (should_skip) {
             res.ok = true;
             res.skipped = true;
@@ -628,13 +649,13 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
 #endif
             char db[32];
             std::snprintf(db, sizeof(db), "%04d-%02d-%02d", tm_b.tm_year + 1900, tm_b.tm_mon + 1, tm_b.tm_mday);
-            label = std::string(db) + " " + src.stem().string();
+            label = std::string(db) + " " + hb::path_utf8(src.stem());
         }
         stamp_text_bottom_right_rgba(final_buf.data(), ow, oh, label);
     }
     const std::uint8_t* final_rgba = final_buf.empty() ? work_rgba : final_buf.data();
 
-    const std::string out_stem = format_output_stem_ex(opts, src.stem().string(), ow, oh, opts.seq_index);
+    const std::string out_stem = format_output_stem_ex(opts, hb::path_utf8(src.stem()), ow, oh, opts.seq_index);
     bool should_skip = false;
     res.dst = resolve_output_path(src, out_dir, opts, out_stem, output_format_ext(opts.format), should_skip);
     if (should_skip) {
@@ -695,32 +716,20 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
             }
 
             if (!best_buf.empty()) {
-                std::ofstream out(res.dst, std::ios::binary | std::ios::trunc);
-                if (out) {
-                    out.write(reinterpret_cast<const char*>(best_buf.data()),
-                              static_cast<std::streamsize>(best_buf.size()));
-                    out.flush();
-                    ok = static_cast<bool>(out);
-                    res.final_jpg_quality = best_q;
-                }
+                ok = hb::write_file_atomic(res.dst, {reinterpret_cast<const char*>(best_buf.data()), best_buf.size()});
+                res.final_jpg_quality = best_q;
             }
         } else {
-            std::ofstream out(res.dst, std::ios::binary | std::ios::trunc);
-            if (out) {
-                const int q = std::clamp(opts.jpg_quality, 10, 100);
-                ok = stbi_write_jpg_to_func(write_stream_cb, &out, ow, oh, 4, final_rgba, q) != 0;
-                out.flush();
-                ok = ok && static_cast<bool>(out);
-                res.final_jpg_quality = q;
-            }
+            std::string file;
+            const int q = std::clamp(opts.jpg_quality, 10, 100);
+            ok = stbi_write_jpg_to_func(write_stream_cb, &file, ow, oh, 4, final_rgba, q) != 0 &&
+                 hb::write_file_atomic(res.dst, file);
+            res.final_jpg_quality = q;
         }
     } else {
-        std::ofstream out(res.dst, std::ios::binary | std::ios::trunc);
-        if (out) {
-            ok = stbi_write_bmp_to_func(write_stream_cb, &out, ow, oh, 4, final_rgba) != 0;
-            out.flush();
-            ok = ok && static_cast<bool>(out);
-        }
+        std::string file;
+        ok = stbi_write_bmp_to_func(write_stream_cb, &file, ow, oh, 4, final_rgba) != 0 &&
+             hb::write_file_atomic(res.dst, file);
     }
 
     res.out_w = ow;
@@ -790,7 +799,7 @@ static bool prepare_oriented_rgba(const std::filesystem::path& src,
 #endif
             char db[32];
             std::snprintf(db, sizeof(db), "%04d-%02d-%02d", tm_b.tm_year + 1900, tm_b.tm_mon + 1, tm_b.tm_mday);
-            label = std::string(db) + " " + src.stem().string();
+            label = std::string(db) + " " + hb::path_utf8(src.stem());
         }
         stamp_text_bottom_right_rgba(out_rgba.data(), ow, oh, label);
     }
@@ -896,11 +905,7 @@ bool combine_images_to_pdf(const std::vector<std::filesystem::path>& images,
         return false;
     }
 
-    std::ofstream out(out_pdf, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        if (error_out) *error_out = "Unable to open output PDF for writing.";
-        return false;
-    }
+    std::ostringstream out(std::ios::binary);
 
     std::vector<std::uint64_t> offsets;
     offsets.push_back(0); // obj 0 dummy
@@ -976,8 +981,7 @@ bool combine_images_to_pdf(const std::vector<std::filesystem::path>& images,
     }
     write_str("trailer\n<< /Size " + std::to_string(offsets.size()) + " /Root 1 0 R >>\nstartxref\n" +
               std::to_string(xref_pos) + "\n%%EOF\n");
-    out.flush();
-    return static_cast<bool>(out);
+    return static_cast<bool>(out) && hb::write_file_atomic(out_pdf, out.view(), error_out);
 }
 
 } // namespace hb::convert

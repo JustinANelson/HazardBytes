@@ -206,6 +206,23 @@ struct JsonPrinter {
     }
 };
 
+// std::regex uses stack space for every character and can take quadratic time, so one very long line
+// would freeze or end the app. Long lines are searched in overlapping pieces instead; a single match can
+// then be at most kOverlap characters long there.
+bool search_pieces(const std::string& line, const std::regex& re, const std::atomic<bool>* cancel) {
+    constexpr std::size_t kPiece = 1024, kOverlap = 256;
+    for (std::size_t at = 0;; at += kPiece - kOverlap) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return false;
+        const std::size_t end = std::min(line.size(), at + kPiece);
+        auto flags = std::regex_constants::match_default;
+        if (at > 0) flags |= std::regex_constants::match_prev_avail | std::regex_constants::match_not_bol;
+        if (end < line.size()) flags |= std::regex_constants::match_not_eol;
+        const auto from = line.begin();
+        if (std::regex_search(from + static_cast<std::ptrdiff_t>(at), from + static_cast<std::ptrdiff_t>(end), re, flags)) return true;
+        if (end == line.size()) return false;
+    }
+}
+
 } // namespace
 
 LogFile::~LogFile() {
@@ -234,7 +251,16 @@ bool LogFile::open(const std::filesystem::path& path, std::string* err) {
     path_ = path;
     file_size_ = query_disk_size();
     index_from(0, true);
+    first_bytes_ = read_first_bytes();
     return true;
+}
+
+std::vector<std::uint8_t> LogFile::read_first_bytes() const {
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(std::min<std::uint64_t>(file_size_, 256)));
+    std::size_t got = 0;
+    read_at(0, bytes.data(), bytes.size(), got);
+    bytes.resize(got);
+    return bytes;
 }
 
 void LogFile::close() {
@@ -340,15 +366,17 @@ bool LogFile::check_for_updates(bool& truncated_out) {
     const std::uint64_t disk_sz = query_disk_size();
     if (disk_sz == file_size_) return false;
 
-    if (disk_sz < file_size_) {
+    const std::uint64_t prev_end = indexed_bytes_;
+    const auto before = std::move(first_bytes_);
+    const bool shrunk = disk_sz < file_size_;
+    file_size_ = disk_sz;
+    first_bytes_ = read_first_bytes();
+    // A log that was started over can already be longer than the old one. Its beginning gives it away.
+    if (shrunk || first_bytes_.size() < before.size() || !std::equal(before.begin(), before.end(), first_bytes_.begin())) {
         truncated_out = true;
-        file_size_ = disk_sz;
         index_from(0, true);
         return true;
     }
-
-    const std::uint64_t prev_end = indexed_bytes_;
-    file_size_ = disk_sz;
     cache_buf_.clear();
     index_from(prev_end, false);
     return true;
@@ -428,7 +456,7 @@ std::vector<std::size_t> filter_lines(const LogFile& file,
     for (std::size_t i = 0; i < total; ++i) {
         if (cancel && cancel->load(std::memory_order_relaxed)) break;
         const std::string line = file.read_line(i);
-        const bool hit = use_regex ? std::regex_search(line, re)
+        const bool hit = use_regex ? search_pieces(line, re, cancel)
                                    : contains_substr(line, query, case_sensitive);
         if (hit) matches.push_back(i);
     }

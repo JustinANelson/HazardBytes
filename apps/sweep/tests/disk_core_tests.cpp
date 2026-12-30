@@ -9,6 +9,7 @@
 #include "hb/fs_links.hpp"
 #include "hb/portable.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -310,6 +311,35 @@ int main() {
         }
         CHECK(found_nm && found_empty);
         std::filesystem::remove_all(art_dir, snap_ec);
+
+        // 13b. Temp cleanup leaves recent files alone and refuses a folder that is not a temp folder
+        {
+            const auto age_dir = std::filesystem::temp_directory_path() / "hb_age_test";
+            std::filesystem::remove_all(age_dir, snap_ec);
+            std::filesystem::create_directories(age_dir / "installer", snap_ec);
+            const auto old_file = age_dir / "old.tmp", new_file = age_dir / "installer" / "setup.dat";
+            { std::ofstream out(old_file); out << "old"; }
+            { std::ofstream out(new_file); out << "in use"; }
+            { std::ofstream out(age_dir / L"odd\xD800.tmp"); out << "x"; } // not valid Unicode
+            std::filesystem::last_write_time(old_file, std::filesystem::file_time_type::clock::now() - std::chrono::hours(48), snap_ec);
+            hb::disk::CleanupTarget t{};
+            t.paths = {age_dir};
+            t.min_age_hours = 24;
+            CHECK(hb::disk::preview_cleanup_target(t, 10).size() == 1);
+            std::vector<hb::disk::CleanupTarget> l{t};
+            hb::disk::analyze_cleanup_targets(l);
+            CHECK(l[0].file_count == 1);
+            CHECK(hb::disk::clean_target(t).files_removed == 1);
+            CHECK(!std::filesystem::exists(old_file, snap_ec) && std::filesystem::exists(new_file, snap_ec));
+            std::filesystem::remove_all(age_dir, snap_ec);
+
+            CHECK(hb::disk::looks_like_temp_folder("C:\\Users\\me\\AppData\\Local\\Temp"));
+            CHECK(hb::disk::looks_like_temp_folder("D:\\TMP"));
+            CHECK(!hb::disk::looks_like_temp_folder("C:\\Users\\me"));
+            CHECK(!hb::disk::looks_like_temp_folder("D:\\Templates"));
+            CHECK(hb::disk::is_protected_system_path("C:\\Users\\me"));
+            CHECK(!hb::disk::is_protected_system_path("C:\\Users\\me\\Downloads"));
+        }
 
         // 14. Cleanup must never follow a junction out of its target folder
         const auto jn_dir = std::filesystem::temp_directory_path() / "hb_junction_test";

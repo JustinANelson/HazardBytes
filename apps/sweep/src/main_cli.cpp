@@ -1,4 +1,5 @@
 #include "hb/disk/analysis.hpp"
+#include "hb/files.hpp"
 #include "hb/disk/cleanup.hpp"
 #include "hb/disk/scanner.hpp"
 #include "hb/disk/startup.hpp"
@@ -83,7 +84,7 @@ int main(int argc, char** argv) {
     const auto config_dir = hb::resolve_config_dir(kAppName, portable);
     std::cout << "HazardBytes " << kAppName << " v" << kVersion << '\n'
               << "Mode:       " << (portable ? "Portable" : "Installed") << '\n'
-              << "Config Dir: " << config_dir.string() << '\n';
+              << "Config Dir: " << hb::path_utf8(config_dir) << '\n';
 
     if (!triage_path.empty()) {
         const std::filesystem::path p(triage_path);

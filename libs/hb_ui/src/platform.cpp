@@ -120,7 +120,9 @@ bool move_to_recycle_bin(const std::filesystem::path& path, std::string* error_o
     SHFILEOPSTRUCTW op{};
     op.wFunc = FO_DELETE;
     op.pFrom = target.c_str();
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    // Network drives, USB sticks and very large items have no Recycle Bin. Windows would delete those
+    // for good without a word, so FOF_WANTNUKEWARNING makes it ask first.
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING;
 
     const int rc = SHFileOperationW(&op);
     if (rc != 0 || op.fAnyOperationsAborted) {

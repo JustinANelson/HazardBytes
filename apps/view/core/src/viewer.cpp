@@ -1,4 +1,5 @@
 #include "hb/view/viewer.hpp"
+#include "hb/files.hpp"
 #include "hb/image_io.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -159,7 +160,7 @@ bool natural_less(std::string_view a, std::string_view b) {
 DecodedImage load_image_rgba(const std::filesystem::path& path, bool auto_orient) {
     DecodedImage out{};
     out.info.path = path;
-    out.info.format_name = format_name_from_ext(path.extension().string());
+    out.info.format_name = format_name_from_ext(hb::path_utf8(path.extension()));
 
     std::error_code ec;
     out.info.file_bytes = std::filesystem::file_size(path, ec);
@@ -199,12 +200,12 @@ std::vector<std::filesystem::path> list_sibling_images(const std::filesystem::pa
     for (const auto& entry : std::filesystem::directory_iterator(
              dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
         if (ec) { ec.clear(); continue; }
-        if (entry.is_regular_file(ec) && !ec && is_supported_image_ext(entry.path().extension().string())) {
+        if (entry.is_regular_file(ec) && !ec && is_supported_image_ext(hb::path_utf8(entry.path().extension()))) {
             out.push_back(entry.path());
         }
     }
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
-        return natural_less(a.filename().string(), b.filename().string());
+        return natural_less(hb::path_utf8(a.filename()), hb::path_utf8(b.filename()));
     });
     return out;
 }

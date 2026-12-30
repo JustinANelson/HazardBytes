@@ -10,6 +10,7 @@ FetchContent_MakeAvailable(stb)
 add_library(hb_common STATIC
     src/portable.cpp
     src/hash.cpp
+    src/files.cpp
     src/fs_links.cpp
     src/image_io.cpp
     src/prefs.cpp

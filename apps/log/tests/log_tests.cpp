@@ -1,5 +1,6 @@
 #include "hb/log/log_reader.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -75,6 +76,22 @@ int main() {
     CHECK(trunc);
     CHECK(lf.line_count() == 1);
     CHECK(lf.read_line(0) == "rotated line");
+
+    // A regular expression on a very long line neither freezes nor crashes, and still finds things
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << std::string(40000, 'a') << '\n' << std::string(3090, 'a') << "NEEDLE42" << std::string(9000, 'a') << '\n' << "short aa\n";
+    }
+    CHECK(lf.check_for_updates(trunc) && trunc); // started over, and already longer than before
+    CHECK(lf.line_count() == 3);
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(hb::log::filter_lines(lf, "(a|b)*z", false, true).empty());
+    CHECK(hb::log::filter_lines(lf, "NEEDLE[0-9]+", true, true) == std::vector<std::size_t>{1});
+    CHECK(hb::log::filter_lines(lf, "^short", true, true) == std::vector<std::size_t>{2});
+    CHECK(hb::log::filter_lines(lf, "^NEEDLE", true, true).empty());
+    CHECK(hb::log::filter_lines(lf, "a$", true, true).size() == 3);
+    std::cout << "long-line regex: " << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - started).count() << " ms\n";
 
     lf.close();
     std::filesystem::remove_all(tmp, ec);

@@ -44,6 +44,7 @@ CaptureImage crop_image(const CaptureImage& src, int x, int y, int w, int h);
 bool copy_image_to_clipboard(const CaptureImage& img);
 bool read_image_from_clipboard(CaptureImage& out_img);
 
+void move_annotations(std::vector<Annotation>& annots, float dx, float dy); // e.g. after a crop
 CaptureImage flatten_annotations(const CaptureImage& base, const std::vector<Annotation>& annots);
 bool save_capture_png(const CaptureImage& base,
                       const std::vector<Annotation>& annots,

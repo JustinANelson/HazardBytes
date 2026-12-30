@@ -1,4 +1,5 @@
 #include "hb/deck/deck.hpp"
+#include "hb/files.hpp"
 #include "hb/net/net.hpp"
 
 #include <algorithm>
@@ -166,7 +167,11 @@ bool save_deck(const std::filesystem::path& path, const std::vector<DeckEntry>& 
             }
         }
         out.flush();
-        if (!out) return false;
+        if (!out) {
+            out.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
     }
 
 #ifdef _WIN32
@@ -181,9 +186,13 @@ bool save_deck(const std::filesystem::path& path, const std::vector<DeckEntry>& 
 #endif
 }
 
-std::vector<DeckEntry> load_deck(const std::filesystem::path& path) {
+std::vector<DeckEntry> load_deck(const std::filesystem::path& path, bool* unreadable) {
     std::vector<DeckEntry> out;
     std::ifstream in(path, std::ios::binary);
+    if (unreadable) {
+        std::error_code ec;
+        *unreadable = !in && std::filesystem::exists(path, ec);
+    }
     if (!in) return out;
 
     DeckEntry cur;
@@ -431,7 +440,9 @@ bool launch_terminal_in_folder(const std::filesystem::path& dir, std::string* er
     }
 #ifdef _WIN32
     if (has_wt_exe()) {
-        return spawn_cmdline("wt.exe -d \"" + dir.string() + "\"", dir, err);
+        std::string quoted = hb::path_utf8(dir);
+        if (quoted.ends_with('\\')) quoted += '\\'; // in C:\" the backslash would escape the quote
+        return spawn_cmdline("wt.exe -d \"" + quoted + "\"", dir, err);
     }
     return spawn_cmdline("cmd.exe", dir, err);
 #else

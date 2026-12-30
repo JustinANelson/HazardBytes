@@ -250,6 +250,10 @@ struct SerialApp {
                 show_toast(err);
                 return;
             }
+            if (static_cast<std::size_t>(w) < bytes.size()) { // e.g. the other side holds the line
+                push_sys("[SENT ONLY " + std::to_string(w) + " OF " + std::to_string(bytes.size()) + " BYTES]");
+                bytes.resize(static_cast<std::size_t>(w));
+            }
         }
         tx_bytes += bytes.size();
         hb::serial::SerialChunk ch;

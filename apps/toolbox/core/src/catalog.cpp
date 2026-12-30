@@ -1,4 +1,5 @@
 #include "hb/toolbox/catalog.hpp"
+#include "hb/files.hpp"
 #include "hb/hash.hpp"
 #include "hb/portable.hpp"
 #include "hb/version.hpp"
@@ -270,8 +271,7 @@ std::filesystem::path detect_recommended_app_exe(const RecommendedAppEntry& app,
 #ifdef _WIN32
     std::vector<std::filesystem::path> roots;
     auto push_env = [&](const char* var, const char* suffix = nullptr) {
-        if (const char* v = std::getenv(var); v && *v) {
-            std::filesystem::path r(v);
+        if (auto r = hb::env_path(var); !r.empty()) {
             if (suffix && *suffix) r /= suffix;
             roots.push_back(std::move(r));
         }
@@ -314,8 +314,8 @@ std::filesystem::path managed_app_dir(const std::string& app_id, bool portable) 
         return hb::get_executable_dir() / "apps" / std::filesystem::path(app_id);
     }
 #ifdef _WIN32
-    if (const char* local = std::getenv("LOCALAPPDATA"); local != nullptr && *local != '\0') {
-        return std::filesystem::path(local) / "HazardBytes" / "apps" / std::filesystem::path(app_id);
+    if (const auto local = hb::env_path("LOCALAPPDATA"); !local.empty()) {
+        return local / "HazardBytes" / "apps" / std::filesystem::path(app_id);
     }
 #endif
     return hb::get_executable_dir() / "apps" / std::filesystem::path(app_id);
@@ -516,7 +516,7 @@ VerifyState verify_local_manifest(const std::filesystem::path& exe_path,
     if (exe_path.empty() || !file_exists(exe_path) || sums.empty()) {
         return VerifyState::Unchecked;
     }
-    const std::string fname = exe_path.filename().string();
+    const std::string fname = hb::path_utf8(exe_path.filename());
     const auto it = sums.find(fname);
     if (it == sums.end() || it->second.empty()) {
         return VerifyState::Unchecked;
@@ -704,7 +704,7 @@ EphemeralRunResult run_once_ephemeral(const AppCatalogEntry& app,
     }
 
     const bool using_local = !source_exe_or_empty.empty();
-    const std::string src = using_local ? source_exe_or_empty.string() : url_fallback;
+    const std::string src = using_local ? hb::path_utf8(source_exe_or_empty) : url_fallback;
     if (src.empty()) {
         std::filesystem::remove_all(stage_dir, ec);
         res.cleaned_up = true;
@@ -712,8 +712,28 @@ EphemeralRunResult run_once_ephemeral(const AppCatalogEntry& app,
         return res;
     }
 
+    // A downloaded program is about to run, so every file of it must match the published checksums.
+    const bool remote = !using_local && (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0);
+    const auto sums = remote ? fetch_sha256sums(derive_sibling_url(src, "SHA256SUMS.txt"))
+                             : std::unordered_map<std::string, std::string>{};
+    auto published = [&](const std::string& file) {
+        const auto it = sums.find(file);
+        return it != sums.end() ? it->second : std::string{};
+    };
+    const std::string exe_sha = !expected_sha256.empty() ? std::string(expected_sha256) : published(app.exe_name);
+    std::string unverified = remote && exe_sha.empty() ? app.exe_name : std::string{};
+    for (const std::string& dep : app.extra_files) {
+        if (remote && unverified.empty() && published(dep).empty()) unverified = dep;
+    }
+    if (!unverified.empty()) {
+        std::filesystem::remove_all(stage_dir, ec);
+        res.cleaned_up = true;
+        res.error = "Refused to run an unverified download (no published SHA-256 for " + unverified + ").";
+        return res;
+    }
+
     const std::filesystem::path staged_exe = stage_dir / app.exe_name;
-    const auto dl = download_file_verified(src, staged_exe, expected_sha256, cancel_flag, progress);
+    const auto dl = download_file_verified(src, staged_exe, exe_sha, cancel_flag, progress);
     if (!dl.ok) {
         std::filesystem::remove_all(stage_dir, ec);
         res.cleaned_up = true;
@@ -724,9 +744,9 @@ EphemeralRunResult run_once_ephemeral(const AppCatalogEntry& app,
     // Stage companion dependencies (e.g. pdfium.dll) alongside the ephemeral executable.
     for (const std::string& dep : app.extra_files) {
         const std::string dep_src = using_local
-                                        ? (source_exe_or_empty.parent_path() / dep).string()
+                                        ? hb::path_utf8((source_exe_or_empty.parent_path() / dep))
                                         : derive_sibling_url(src, dep);
-        const auto dep_dl = download_file_verified(dep_src, stage_dir / dep, {}, cancel_flag, progress);
+        const auto dep_dl = download_file_verified(dep_src, stage_dir / dep, published(dep), cancel_flag, progress);
         if (!dep_dl.ok) {
             std::filesystem::remove_all(stage_dir, ec);
             res.cleaned_up = true;

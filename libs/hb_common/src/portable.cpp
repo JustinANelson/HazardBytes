@@ -1,5 +1,7 @@
 #include "hb/portable.hpp"
 
+#include "hb/files.hpp"
+
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -19,16 +21,16 @@
 
 namespace hb {
 
-std::filesystem::path get_executable_dir() {
+std::filesystem::path get_executable_path() {
 #ifdef _WIN32
     std::vector<wchar_t> buffer(MAX_PATH);
     while (true) {
         DWORD len = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
         if (len == 0) {
-            return std::filesystem::current_path();
+            return {};
         }
         if (len < buffer.size()) {
-            return std::filesystem::path(std::wstring(buffer.data(), len)).parent_path();
+            return std::filesystem::path(std::wstring(buffer.data(), len));
         }
         buffer.resize(buffer.size() * 2);
     }
@@ -36,10 +38,15 @@ std::filesystem::path get_executable_dir() {
     std::array<char, 4096> buffer{};
     ssize_t len = readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
     if (len > 0) {
-        return std::filesystem::path(std::string(buffer.data(), static_cast<std::size_t>(len))).parent_path();
+        return std::filesystem::path(std::string(buffer.data(), static_cast<std::size_t>(len)));
     }
-    return std::filesystem::current_path();
+    return {};
 #endif
+}
+
+std::filesystem::path get_executable_dir() {
+    const auto exe = get_executable_path();
+    return exe.empty() ? std::filesystem::current_path() : exe.parent_path();
 }
 
 bool is_portable_mode(int argc, char** argv) {
@@ -66,8 +73,8 @@ std::filesystem::path resolve_config_dir(std::string_view app_name, bool portabl
     }
 
 #ifdef _WIN32
-    if (const char* appdata = std::getenv("APPDATA"); appdata != nullptr && *appdata != '\0') {
-        return std::filesystem::path(appdata) / "HazardBytes" / std::filesystem::path(app_name);
+    if (const auto appdata = env_path("APPDATA"); !appdata.empty()) {
+        return appdata / "HazardBytes" / std::filesystem::path(app_name);
     }
 #else
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg != nullptr && *xdg != '\0') {

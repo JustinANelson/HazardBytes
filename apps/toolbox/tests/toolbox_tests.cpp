@@ -3,6 +3,8 @@
 #include "hb/toolbox/downloader.hpp"
 #include "hb/version.hpp"
 
+#include "hb/files.hpp"
+#include <windows.h>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -195,6 +197,35 @@ int main() {
         sums["source.bin"] = "0000000000000000000000000000000000000000000000000000000000000000";
         CHECK(hb::toolbox::verify_local_manifest(src, sums) == hb::toolbox::VerifyState::Mismatch);
         CHECK(hb::toolbox::verify_local_manifest(tmp / "nonexistent.exe", sums) == hb::toolbox::VerifyState::Unchecked);
+
+        // Shared helpers: folders with accents, and writes that keep the old file when they fail
+        {
+            CHECK(SetEnvironmentVariableW(L"HB_TEST_DIR", L"C:\\Jos\u00e9 \u65e5\u672c") != 0);
+            CHECK(hb::env_path("HB_TEST_DIR") == std::filesystem::path(L"C:\\Jos\u00e9 \u65e5\u672c"));
+            CHECK(hb::path_utf8(hb::env_path("HB_TEST_DIR")) == "C:\\Jos\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC");
+            CHECK(hb::env_path("HB_TEST_NOT_SET").empty());
+
+            const auto keep = tmp / "keep.txt";
+            CHECK(hb::write_file_atomic(keep, "first") && hb::write_file_atomic(keep, "second"));
+            HANDLE h = CreateFileW(keep.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            std::string why;
+            CHECK(!hb::write_file_atomic(keep, "third", &why) && !why.empty());
+            CloseHandle(h);
+            std::ifstream in(keep);
+            std::string text;
+            in >> text;
+            CHECK(text == "second" && !std::filesystem::exists(tmp / "keep.txt.part"));
+        }
+
+        // Run Once refuses a download without published checksums (nothing listens on this address)
+        {
+            hb::toolbox::AppCatalogEntry app{};
+            app.id = "x";
+            app.name = "X";
+            app.exe_name = "x.exe";
+            const auto r = hb::toolbox::run_once_ephemeral(app, {}, "http://127.0.0.1:9/x.exe", {}, {}, nullptr, nullptr);
+            CHECK(!r.launched && r.cleaned_up && r.error.find("unverified") != std::string::npos);
+        }
 
         // 13. default_recommended_apps has 15 companion apps & detect_recommended_app_exe works
         const auto recs = hb::toolbox::default_recommended_apps();

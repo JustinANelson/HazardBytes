@@ -13,6 +13,7 @@
 #  endif
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include <windows.h>
 #endif
 
 #define CHECK(cond)                                                                      \
@@ -136,6 +137,26 @@ int main() {
 #endif
 
     std::filesystem::remove_all(tmp, ec);
+#ifdef _WIN32
+    // A list that exists but cannot be read is reported, so the app does not replace it with an empty one
+    {
+        std::error_code lock_ec;
+        const auto locked = std::filesystem::temp_directory_path() / "hb_deck_locked.ini";
+        hb::deck::DeckEntry e;
+        e.id = "1";
+        e.name = "Router";
+        CHECK(hb::deck::save_deck(locked, {e}));
+        bool unreadable = true;
+        CHECK(hb::deck::load_deck(locked, &unreadable).size() == 1 && !unreadable);
+        HANDLE h = CreateFileW(locked.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        CHECK(hb::deck::load_deck(locked, &unreadable).empty() && unreadable);
+        CloseHandle(h);
+        std::filesystem::remove(locked, lock_ec);
+        CHECK(hb::deck::load_deck(locked, &unreadable).empty() && !unreadable); // the first start
+    }
+#endif
+
     std::cout << "All hb_deck_tests passed.\n";
     return 0;
 }

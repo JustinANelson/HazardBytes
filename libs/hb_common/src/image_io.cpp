@@ -3,16 +3,18 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
-#include <fstream>
+#include "hb/files.hpp"
+
+#include <string>
 #include <vector>
 
 namespace hb {
 namespace {
 
 void stbi_write_callback(void* context, void* data, int size) {
-    auto* out = static_cast<std::ofstream*>(context);
+    auto* out = static_cast<std::string*>(context);
     if (out != nullptr && data != nullptr && size > 0) {
-        out->write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+        out->append(static_cast<const char*>(data), static_cast<std::size_t>(size));
     }
 }
 
@@ -25,13 +27,9 @@ bool write_rgba_png(const std::filesystem::path& path,
     if (width <= 0 || height <= 0 || rgba_pixels == nullptr) {
         return false;
     }
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return false;
-    }
-    const int ok = stbi_write_png_to_func(stbi_write_callback, &out, width, height, 4, rgba_pixels, width * 4);
-    out.flush();
-    return ok != 0 && static_cast<bool>(out);
+    std::string png;
+    return stbi_write_png_to_func(stbi_write_callback, &png, width, height, 4, rgba_pixels, width * 4) != 0 &&
+           write_file_atomic(path, png);
 }
 
 bool write_bgra_png(const std::filesystem::path& path,

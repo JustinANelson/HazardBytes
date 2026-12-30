@@ -1,4 +1,5 @@
 #include "hb/convert/converter.hpp"
+#include "hb/files.hpp"
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
 #include "hb/ui/platform.hpp"
@@ -87,6 +88,9 @@ struct BatchConvertJob {
         worker = std::thread([this, inputs = std::move(inputs), out_dir = std::move(out_dir), base_opts]() {
             const std::size_t n = inputs.size();
             std::vector<hb::convert::ConvertItemResult> out(n);
+            auto batch_opts = base_opts;
+            batch_opts.taken = std::make_shared<hb::convert::OutputNames>();
+            for (const auto& p : inputs) batch_opts.taken->claim(p);
             std::atomic<std::size_t> next_idx{0};
             const unsigned hw = std::thread::hardware_concurrency();
             const std::size_t threads = std::min<std::size_t>(std::max<unsigned>(1u, std::min<unsigned>(hw == 0 ? 2 : hw, 4)), n);
@@ -98,7 +102,7 @@ struct BatchConvertJob {
                     while (!cancel.load(std::memory_order_relaxed)) {
                         const std::size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
                         if (i >= n) break;
-                        auto opts = base_opts;
+                        auto opts = batch_opts;
                         opts.seq_index = base_opts.seq_start + static_cast<int>(i);
                         out[i] = hb::convert::convert_image(inputs[i], out_dir, opts);
                         done_count.fetch_add(1, std::memory_order_relaxed);
@@ -366,7 +370,7 @@ int main(int argc, char** argv) {
                 sync_opts();
                 std::string err;
                 toast = hb::convert::combine_images_to_pdf(queue, opts, pdf_dst, &err)
-                            ? ("Exported photo submittal PDF: " + pdf_dst.string())
+                            ? ("Exported photo submittal PDF: " + hb::path_utf8(pdf_dst))
                             : ("PDF export failed: " + err);
                 needs_redraw = true;
             }
@@ -563,7 +567,7 @@ int main(int argc, char** argv) {
             ImGui::EndTabBar();
         }
 
-        if (!out_dir.empty()) ImGui::TextDisabled("Output: %s%s", out_dir.string().c_str(), opts.preserve_subfolders ? " (mirrors subfolders)" : "");
+        if (!out_dir.empty()) ImGui::TextDisabled("Output: %s%s", hb::path_utf8(out_dir).c_str(), opts.preserve_subfolders ? " (mirrors subfolders)" : "");
         else ImGui::TextDisabled("Output: Next to source (%s%s)", kTmplLabels[name_tmpl_idx],
                                  opts.rename_only ? ".<orig>" : hb::convert::output_format_ext(opts.format));
 
@@ -588,7 +592,7 @@ int main(int argc, char** argv) {
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     ImGui::PushID(ri);
-                    if (ImGui::Selectable(r.src.filename().string().c_str(), ri == selected_row, ImGuiSelectableFlags_SpanAllColumns)) {
+                    if (ImGui::Selectable(hb::path_utf8(r.src.filename()).c_str(), ri == selected_row, ImGuiSelectableFlags_SpanAllColumns)) {
                         selected_row = ri;
                         load_preview(std::filesystem::exists(r.dst) ? r.dst : r.src);
                     }
@@ -625,12 +629,12 @@ int main(int argc, char** argv) {
                 ImGui::TableSetupColumn("New Name (Preview)");
                 ImGui::TableHeadersRow();
                 for (int qi = 0; qi < static_cast<int>(queue.size()); ++qi) {
-                    const std::string ext = opts.rename_only ? queue[qi].extension().string() : hb::convert::output_format_ext(opts.format);
-                    const std::string new_name = hb::convert::format_output_stem_ex(opts, queue[qi].stem().string(), 0, 0, opts.seq_start + qi) + ext;
+                    const std::string ext = opts.rename_only ? hb::path_utf8(queue[qi].extension()) : hb::convert::output_format_ext(opts.format);
+                    const std::string new_name = hb::convert::format_output_stem_ex(opts, hb::path_utf8(queue[qi].stem()), 0, 0, opts.seq_start + qi) + ext;
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     ImGui::PushID(3000 + qi);
-                    if (ImGui::Selectable(queue[qi].filename().string().c_str(), qi == selected_queue_row, ImGuiSelectableFlags_SpanAllColumns)) {
+                    if (ImGui::Selectable(hb::path_utf8(queue[qi].filename()).c_str(), qi == selected_queue_row, ImGuiSelectableFlags_SpanAllColumns)) {
                         selected_queue_row = qi;
                         selected_row = -1;
                         load_estimate_preview(queue[qi]);

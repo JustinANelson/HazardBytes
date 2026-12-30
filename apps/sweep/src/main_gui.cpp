@@ -1,4 +1,5 @@
 #include "hb/disk/analysis.hpp"
+#include "hb/files.hpp"
 #include "hb/disk/cleanup.hpp"
 #include "hb/disk/scanner.hpp"
 #include "hb/disk/startup.hpp"
@@ -911,7 +912,7 @@ int main(int argc, char** argv) {
             if (app.artifact_has_result) {
                 app.artifact_hits.clear();
                 for (auto& h : app.pending_artifacts) {
-                    if (!app.is_excluded_path(h.path.string())) app.artifact_hits.push_back(std::move(h));
+                    if (!app.is_excluded_path(hb::path_utf8(h.path))) app.artifact_hits.push_back(std::move(h));
                 }
                 app.pending_artifacts.clear();
                 app.artifact_has_result = false;
@@ -1718,7 +1719,7 @@ int main(int argc, char** argv) {
                             ImGui::BeginTooltip();
                             ImGui::TextWrapped("%s", t.description.c_str());
                             for (const auto& p : t.paths) {
-                                ImGui::TextDisabled("%s", p.string().c_str());
+                                ImGui::TextDisabled("%s", hb::path_utf8(p).c_str());
                             }
                             ImGui::EndTooltip();
                         }
@@ -1750,12 +1751,12 @@ int main(int argc, char** argv) {
                         ImGui::SameLine();
                         ImGui::TextDisabled("[%s · %s]", h.kind.c_str(), hb::format_bytes(h.bytes).c_str());
                         ImGui::SameLine();
-                        ImGui::TextUnformatted(h.path.string().c_str());
+                        ImGui::TextUnformatted(hb::path_utf8(h.path).c_str());
                         ImGui::PopID();
                     }
                     if (recycle_idx >= 0) {
                         std::string err;
-                        const std::string rp = app.artifact_hits[recycle_idx].path.string();
+                        const std::string rp = hb::path_utf8(app.artifact_hits[recycle_idx].path);
                         if (!hb::disk::is_protected_system_path(rp) && hb::ui::move_to_recycle_bin(rp, &err)) {
                             app.show_toast("Recycled artifact: " + rp);
                             app.artifact_hits.erase(app.artifact_hits.begin() + recycle_idx);
@@ -2020,7 +2021,7 @@ int main(int argc, char** argv) {
                 ImGui::TextDisabled("No individual files to preview (empty or Recycle Bin).");
             } else {
                 for (const auto& f : app.cleanup_preview_rows) {
-                    ImGui::Text("%-10s  %s", hb::format_bytes(f.bytes).c_str(), f.path.string().c_str());
+                    ImGui::Text("%-10s  %s", hb::format_bytes(f.bytes).c_str(), hb::path_utf8(f.path).c_str());
                 }
             }
             ImGui::EndChild();

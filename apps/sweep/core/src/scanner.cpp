@@ -1,4 +1,5 @@
 #include "hb/disk/scanner.hpp"
+#include "hb/files.hpp"
 #include "hb/disk/ntfs_mft.hpp"
 
 #include <algorithm>
@@ -437,7 +438,7 @@ ScanTree scan_sync(const std::string& root_path,
                     sz = 0;
                 }
             }
-            const std::string name = entry.path().filename().string();
+            const std::string name = hb::path_utf8(entry.path().filename());
             const std::uint32_t cid = tree.add_node(
                 parent_id, name, is_dir, sz, is_symlink ? kFlagReparse : 0);
             if (is_dir && !is_symlink) {
