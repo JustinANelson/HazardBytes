@@ -531,14 +531,15 @@ void build_markup_objects(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
 
 // Draws the markup into the page content itself. Used for flattened PDFs and PNG export.
 static void burn_markup_into_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m) {
+    const PageSpace space = PageSpace::of(page);
     if (m.kind == MarkupKind::CommentNote) {
         unsigned int r = 0, g = 0, b = 0, a = 0;
         unpack_rgba(m.color_rgba, r, g, b, a);
         const PdfRect nr = m.rect.normalized();
         FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(page, FPDF_ANNOT_TEXT);
         if (annot != nullptr) {
-            FS_RECTF ar{nr.left, nr.top, nr.left + 20.0f, nr.top - 20.0f};
-            if (ar.bottom > ar.top) std::swap(ar.bottom, ar.top);
+            const PdfRect icon = space.to_file(PdfRect{nr.left, nr.top - 20.0f, nr.left + 20.0f, nr.top}).normalized();
+            const FS_RECTF ar{icon.left, icon.top, icon.right, icon.bottom};
             FPDFAnnot_SetRect(annot, &ar);
             FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_Color, r, g, b, 255);
             if (!m.text.empty()) {
@@ -553,7 +554,10 @@ static void burn_markup_into_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const Marku
         }
         return;
     }
-    build_markup_objects(doc, page, m, [page](FPDF_PAGEOBJECT obj) { FPDFPage_InsertObject(page, obj); });
+    build_markup_objects(doc, page, m, [&](FPDF_PAGEOBJECT obj) {
+        FPDFPageObj_Transform(obj, space.a, space.b, space.c, space.d, space.e, space.f);
+        FPDFPage_InsertObject(page, obj);
+    });
 }
 
 // Removes HazardBytes markups from a page. `keep` is asked about each one first.
@@ -827,8 +831,9 @@ std::vector<SearchMatch> PdfDocument::search_text(std::string_view query_utf8,
                     for (int ri = 0; ri < rc; ++ri) {
                         double l = 0, t = 0, r = 0, b = 0;
                         if (FPDFText_GetRect(tp, ri, &l, &t, &r, &b)) {
-                            m.boxes.push_back(PdfRect{static_cast<float>(l), static_cast<float>(b),
-                                                      static_cast<float>(r), static_cast<float>(t)});
+                            m.boxes.push_back(PageSpace::of(page).to_display(
+                                PdfRect{static_cast<float>(l), static_cast<float>(b),
+                                        static_cast<float>(r), static_cast<float>(t)}).normalized());
                         }
                     }
                     matches.push_back(std::move(m));
@@ -847,7 +852,7 @@ std::string PdfDocument::extract_text_in_rect(int page_index, PdfRect pdf_rect) 
     if (doc_ == nullptr || page_index < 0 || page_index >= page_count()) {
         return {};
     }
-    const PdfRect nr = pdf_rect.normalized();
+    PdfRect nr = pdf_rect.normalized();
     if (nr.width() < 1.0f || nr.height() < 1.0f) {
         return {};
     }
@@ -855,6 +860,7 @@ std::string PdfDocument::extract_text_in_rect(int page_index, PdfRect pdf_rect) 
     if (page == nullptr) {
         return {};
     }
+    nr = PageSpace::of(page).to_file(nr).normalized();
     std::string result;
     FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
     if (tp != nullptr) {
@@ -959,7 +965,7 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
     const int pages = FPDF_GetPageCount(save_doc);
     std::vector<MarkupItem> named; // copies given a uid; reserved so pointers stay valid
     named.reserve(markups.size());
-    std::vector<const MarkupItem*> created;
+    std::vector<CreatedMarkup> created;
     bool ok = true;
     for (auto& [pi, list] : by_page) {
         if (pi < 0 || pi >= pages) {
@@ -990,7 +996,7 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
                 named.back().uid = make_markup_uid();
                 m = &named.back();
             }
-            if (create_markup_annotation(save_doc, page, *m, created.size())) created.push_back(m);
+            if (create_markup_annotation(save_doc, page, *m, created.size())) created.push_back({m, PageSpace::of(page)});
         }
         if (flatten) {
             FPDFPage_GenerateContent(page);

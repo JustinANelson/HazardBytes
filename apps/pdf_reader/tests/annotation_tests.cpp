@@ -6,8 +6,10 @@
 #include "fpdf_annot.h"
 #include "fpdf_edit.h"
 #include "fpdf_save.h"
+#include "fpdf_transformpage.h"
 #include "fpdfview.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -343,6 +345,88 @@ int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesy
     PdfDocument mg;
     CHECK(mg.open(tmp / "mg.pdf", &err));
     CHECK(mg.saved_markups().size() == 24);
+
+    // Drawing sheets are often stored rotated, cropped, or with an offset origin. Markups must land
+    // where they were drawn, and search and text selection must match what is on screen.
+    for (int variant = 1; variant <= 7; ++variant) {
+        const int rotation = variant % 4;
+        const bool cropped = variant >= 4;
+        const auto sheet = tmp / ("sheet" + std::to_string(variant) + ".pdf");
+        CHECK(edit_externally(src_pdf, sheet, [&](FPDF_PAGE p) {
+            if (cropped) FPDFPage_SetCropBox(p, 30, 50, 590, 770);
+            FPDFPage_SetRotation(p, rotation);
+        }));
+        PdfDocument sd;
+        CHECK(sd.open(sheet, &err));
+        const auto before = sd.render_page(0, 1.0f);
+        float w = 0, h = 0;
+        CHECK(sd.page_size_pts(0, w, h));
+
+        // A box drawn 100-200 across and 150-220 down the screen shows up exactly there.
+        MarkupItem box{};
+        box.kind = MarkupKind::BoxRect;
+        box.color_rgba = 0x00FF00FFu;
+        box.rect = PdfRect{100, h - 220, 200, h - 150};
+        for (const bool flatten : {false, true}) {
+            const auto out = tmp / "box.pdf";
+            CHECK(sd.save_copy(out, {box}, &err, flatten));
+            PdfDocument bd;
+            CHECK(bd.open(out, &err, false));
+            const auto bmp = bd.render_page(0, 1.0f);
+            int x0 = 9999, y0 = 9999, x1 = -1, y1 = -1;
+            for (int y = 0; y < bmp.height; ++y) {
+                for (int x = 0; x < bmp.width; ++x) {
+                    const auto* px = &bmp.bgra[(static_cast<std::size_t>(y) * bmp.width + x) * 4];
+                    if (px[1] < 200 || px[0] > 80 || px[2] > 80) continue;
+                    x0 = std::min(x0, x);
+                    x1 = std::max(x1, x);
+                    y0 = std::min(y0, y);
+                    y1 = std::max(y1, y);
+                }
+            }
+            CHECK(std::abs(x0 - 100) <= 2 && std::abs(x1 - 200) <= 2 && std::abs(y0 - 150) <= 2 && std::abs(y1 - 220) <= 2);
+        }
+
+        // Search boxes cover the word on screen, and selecting that area gives the word back.
+        const auto hits = sd.search_text("OFFICE");
+        CHECK(!hits.empty() && !hits[0].boxes.empty());
+        const PdfRect hb = hits[0].boxes[0];
+        CHECK(sd.extract_text_in_rect(0, hb).find("OFFICE") != std::string::npos);
+        int dark = 0;
+        for (int y = static_cast<int>(h - hb.top); y < static_cast<int>(h - hb.bottom); ++y) {
+            for (int x = static_cast<int>(hb.left); x < static_cast<int>(hb.right); ++x) {
+                CHECK(x >= 0 && y >= 0 && x < before.width && y < before.height);
+                dark += before.bgra[(static_cast<std::size_t>(y) * before.width + x) * 4] < 128 ? 1 : 0;
+            }
+        }
+        CHECK(dark > 20);
+
+        // Every type survives, and annotated and flattened copies match.
+        CHECK(sd.save_copy(tmp / "rt.pdf", no_comment, &err));
+        CHECK(sd.save_copy(tmp / "rt_flat.pdf", no_comment, &err, true));
+        PdfDocument rt, raw, flat;
+        CHECK(rt.open(tmp / "rt.pdf", &err));
+        CHECK(raw.open(tmp / "rt.pdf", &err, false));
+        CHECK(flat.open(tmp / "rt_flat.pdf", &err));
+        CHECK(rt.saved_markups().size() == no_comment.size());
+        for (std::size_t i = 0; i < no_comment.size(); ++i) {
+            const auto& a = no_comment[i];
+            const auto& b = rt.saved_markups()[i];
+            CHECK(a.kind == b.kind && a.points.size() == b.points.size());
+            for (std::size_t k = 0; k < a.points.size(); ++k) {
+                CHECK(close_to(a.points[k].first, b.points[k].first) && close_to(a.points[k].second, b.points[k].second));
+            }
+            if (!a.points.empty()) continue;
+            const bool line = a.kind == MarkupKind::Arrow || a.kind == MarkupKind::MeasureLine || a.kind == MarkupKind::Callout;
+            const PdfRect ra = line ? a.rect : a.rect.normalized(), rb = line ? b.rect : b.rect.normalized();
+            CHECK(close_to(ra.left, rb.left) && close_to(ra.right, rb.right));
+            CHECK(close_to(ra.bottom, rb.bottom) && close_to(ra.top, rb.top));
+        }
+        CHECK(differing_pixels(before, rt.render_page(0, 1.0f)) == 0);
+        const int d = differing_pixels(raw.render_page(0, 1.0f), flat.render_page(0, 1.0f));
+        if (d != 0) std::cout << "sheet variant " << variant << ": " << d << " pixels differ\n";
+        CHECK(d >= 0 && d < 200);
+    }
 
     // A save that cannot be written reports failure.
     CHECK(!doc.save_copy(tmp / "no_such_dir" / "x.pdf", ms, &err));

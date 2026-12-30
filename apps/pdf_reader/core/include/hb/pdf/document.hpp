@@ -17,7 +17,8 @@ struct PageBitmap {
     bool empty() const noexcept { return width <= 0 || height <= 0 || bgra.empty(); }
 };
 
-// PDF coordinate space (points, origin at bottom-left, Y increases upward).
+// Points on the page as displayed: origin at the bottom-left of the visible page after the page's own
+// rotation and cropping, Y increases upward. PdfDocument converts to and from the file's coordinates.
 struct PdfRect {
     float left = 0.0f;
     float bottom = 0.0f;

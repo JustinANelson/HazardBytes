@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <sstream>
+#include <tuple>
 
 namespace hb::pdf::detail {
 namespace {
@@ -363,8 +364,11 @@ const Entry* find_entry(const std::vector<Entry>& entries, std::string_view key)
 }
 
 // Standard dictionary entries that turn a stamp into the right kind of annotation.
-std::map<std::string, std::string> native_entries(const MarkupItem& m, const PdfRect& ar) {
+std::map<std::string, std::string> native_entries(const CreatedMarkup& created, const PdfRect& ar) {
     std::map<std::string, std::string> e;
+    const MarkupItem& shown = *created.item;
+    const MarkupItem m = created.space.to_file(shown);
+    if (is_text_kind(m.kind) && created.space.rotation != 0) e["Rotate"] = std::to_string(created.space.rotation);
     const PdfRect nr = m.rect.normalized();
     const std::string border = "<</W " + num(m.stroke_width) + "/S/S>>";
     auto quad_corners = [&]() {
@@ -390,15 +394,23 @@ std::map<std::string, std::string> native_entries(const MarkupItem& m, const Pdf
             e["BS"] = border;
             // Text sits up and to the right of the tail; /RD is that box's inset from /Rect.
             const float fsz = effective_font_size(m);
-            const float bottom = std::clamp(m.rect.top - fsz * 0.25f, ar.bottom, ar.top);
-            const float left = std::clamp(m.rect.right + 2.0f, ar.left, ar.right);
-            const float top = std::clamp(bottom + fsz * 1.5f, ar.bottom, ar.top);
-            e["RD"] = "[" + nums({left - ar.left, ar.top - top, 0.0f, bottom - ar.bottom}) + "]";
+            const PdfRect outer = created.space.to_display(ar).normalized();
+            const float bottom = std::clamp(shown.rect.top - fsz * 0.25f, outer.bottom, outer.top);
+            const float left = std::clamp(shown.rect.right + 2.0f, outer.left, outer.right);
+            const float top = std::clamp(bottom + fsz * 1.5f, outer.bottom, outer.top);
+            const PdfRect box = created.space.to_file(PdfRect{left, bottom, outer.right, top}).normalized();
+            e["RD"] = "[" + nums({box.left - ar.left, ar.top - box.top, ar.right - box.right, box.bottom - ar.bottom}) + "]";
             break;
         }
         case MarkupKind::Highlight:
             e["Subtype"] = "/Highlight";
-            e["QuadPoints"] = "[" + nums({nr.left, nr.top, nr.right, nr.top, nr.left, nr.bottom, nr.right, nr.bottom}) + "]";
+            {
+                // Upper-left, upper-right, lower-left, lower-right as displayed.
+                const PdfRect s = shown.rect.normalized();
+                const auto ul = created.space.to_file(s.left, s.top), ur = created.space.to_file(s.right, s.top);
+                const auto ll = created.space.to_file(s.left, s.bottom), lr = created.space.to_file(s.right, s.bottom);
+                e["QuadPoints"] = "[" + nums(flat_points({ul, ur, ll, lr})) + "]";
+            }
             e["CA"] = "0.376";
             break;
         case MarkupKind::BoxRect:
@@ -510,21 +522,55 @@ bool read_stamp_bitmap(FPDF_ANNOTATION annot, PageBitmap& out) {
 
 } // namespace
 
-bool create_markup_annotation(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m, std::size_t index) {
+PageSpace PageSpace::of(FPDF_PAGE page) {
+    PageSpace s;
+    FS_RECTF box{0.0f, 792.0f, 612.0f, 0.0f};
+    FPDF_GetPageBoundingBox(page, &box);
+    const float top = std::max(box.top, box.bottom), bottom = std::min(box.top, box.bottom);
+    switch (((FPDFPage_GetRotation(page) % 4) + 4) % 4) {
+        case 1: s = PageSpace{0, 1, -1, 0, box.right, bottom, 90}; break;
+        case 2: s = PageSpace{-1, 0, 0, -1, box.right, top, 180}; break;
+        case 3: s = PageSpace{0, -1, 1, 0, box.left, top, 270}; break;
+        default: s = PageSpace{1, 0, 0, 1, box.left, bottom, 0}; break;
+    }
+    return s;
+}
+
+PdfRect PageSpace::to_file(const PdfRect& r) const {
+    const auto p = to_file(r.left, r.bottom), q = to_file(r.right, r.top);
+    return PdfRect{p.first, p.second, q.first, q.second};
+}
+
+PdfRect PageSpace::to_display(const PdfRect& r) const {
+    const auto p = to_display(r.left, r.bottom), q = to_display(r.right, r.top);
+    return PdfRect{p.first, p.second, q.first, q.second};
+}
+
+MarkupItem PageSpace::to_file(const MarkupItem& m) const {
+    MarkupItem out = m;
+    out.rect = to_file(m.rect);
+    for (auto& p : out.points) p = to_file(p.first, p.second);
+    return out;
+}
+
+bool create_markup_annotation(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& shown, std::size_t index) {
+    const PageSpace space = PageSpace::of(page);
+    const MarkupItem m = space.to_file(shown);
     const PdfRect nr = m.rect.normalized();
     std::vector<FPDF_PAGEOBJECT> objects;
     PdfRect ar{};
 
     if (m.kind == MarkupKind::CommentNote) {
-        ar = PdfRect{nr.left, nr.top - 20.0f, nr.left + 20.0f, nr.top};
+        const PdfRect s = shown.rect.normalized();
+        ar = space.to_file(PdfRect{s.left, s.top - 20.0f, s.left + 20.0f, s.top}).normalized();
     } else {
-        build_markup_objects(doc, page, m, [&](FPDF_PAGEOBJECT obj) { objects.push_back(obj); });
+        build_markup_objects(doc, page, shown, [&](FPDF_PAGEOBJECT obj) { objects.push_back(obj); });
         if (objects.empty()) return false;
         constexpr float kInf = std::numeric_limits<float>::max();
         PdfRect bounds{kInf, kInf, -kInf, -kInf};
         for (FPDF_PAGEOBJECT obj : objects) {
-            // PDFium only works out a new path's bounds when it is transformed.
-            FPDFPageObj_Transform(obj, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            // Also needed on upright pages: PDFium only works out a new path's bounds here.
+            FPDFPageObj_Transform(obj, space.a, space.b, space.c, space.d, space.e, space.f);
             float l = 0, b = 0, r = 0, t = 0;
             if (!FPDFPageObj_GetBounds(obj, &l, &b, &r, &t)) continue;
             bounds.left = std::min(bounds.left, l);
@@ -624,7 +670,7 @@ void remove_annotation_with_popup(FPDF_PAGE page, int& index) {
     if (popup_index < index) --index;
 }
 
-bool upgrade_annotations(std::vector<std::uint8_t>& pdf, const std::vector<const MarkupItem*>& items) {
+bool upgrade_annotations(std::vector<std::uint8_t>& pdf, const std::vector<CreatedMarkup>& items) {
     if (items.empty()) return true;
     const std::string_view data(reinterpret_cast<const char*>(pdf.data()), pdf.size());
 
@@ -692,7 +738,7 @@ bool upgrade_annotations(std::vector<std::uint8_t>& pdf, const std::vector<const
             if (rect == nullptr || rect->value.size() < 2) return false;
             const auto rv = parse_nums(std::string(rect->value.substr(1, rect->value.size() - 2)));
             if (rv.size() != 4) return false;
-            native = native_entries(*items[pd.item], PdfRect{rv[0], rv[1], rv[2], rv[3]}.normalized());
+            native = native_entries(items[pd.item], PdfRect{rv[0], rv[1], rv[2], rv[3]}.normalized());
             if (const auto it = popup_number.find(pd.item); it != popup_number.end()) {
                 native["Popup"] = std::to_string(it->second) + " 0 R";
             }
@@ -724,7 +770,7 @@ bool upgrade_annotations(std::vector<std::uint8_t>& pdf, const std::vector<const
     return true;
 }
 
-bool read_markup_annotation(FPDF_DOCUMENT, FPDF_PAGE, FPDF_ANNOTATION annot, int page_index, MarkupItem& out) {
+bool read_markup_annotation(FPDF_DOCUMENT, FPDF_PAGE page, FPDF_ANNOTATION annot, int page_index, MarkupItem& out) {
     const std::string kind_name = get_string(annot, kKeyKind);
     if (kind_name.empty()) return false;
     const auto* kind = std::find_if(std::begin(kAllKinds), std::end(kAllKinds),
@@ -739,15 +785,18 @@ bool read_markup_annotation(FPDF_DOCUMENT, FPDF_PAGE, FPDF_ANNOTATION annot, int
     const bool native = subtype == native_subtype(m.kind);
     if (!native && subtype != FPDF_ANNOT_STAMP) return false;
 
-    const auto geo = parse_nums(get_string(annot, kKeyGeo));
+    const PageSpace space = PageSpace::of(page);
+    auto geo = parse_nums(get_string(annot, kKeyGeo));
     std::istringstream data(get_string(annot, kKeyData));
     if (geo.size() != 8 || !(data >> m.color_rgba >> m.stroke_width >> m.font_size)) return false;
     FS_RECTF now{};
     if (!FPDFAnnot_GetRect(annot, &now)) return false;
 
     // If another editor moved or resized the annotation, carry the same change over to the markup.
-    const PdfRect was{geo[4], geo[5], geo[6], geo[7]};
-    const PdfRect cur = PdfRect{now.left, now.bottom, now.right, now.top}.normalized();
+    const PdfRect was = space.to_display(PdfRect{geo[4], geo[5], geo[6], geo[7]}).normalized();
+    const PdfRect cur = space.to_display(PdfRect{now.left, now.bottom, now.right, now.top}).normalized();
+    const PdfRect saved = space.to_display(PdfRect{geo[0], geo[1], geo[2], geo[3]});
+    geo = {saved.left, saved.bottom, saved.right, saved.top};
     auto map_axis = [](float v, float was0, float was1, float cur0, float cur1) {
         const float was_len = was1 - was0, cur_len = cur1 - cur0;
         if (std::fabs(cur0 - was0) < 0.01f && std::fabs(cur1 - was1) < 0.01f) return v;
@@ -766,18 +815,20 @@ bool read_markup_annotation(FPDF_DOCUMENT, FPDF_PAGE, FPDF_ANNOTATION annot, int
     }
     const auto saved_pts = parse_nums(get_string(annot, kKeyPoints));
     for (std::size_t i = 0; i + 1 < saved_pts.size(); i += 2) {
-        m.points.emplace_back(map_x(saved_pts[i]), map_y(saved_pts[i + 1]));
+        const auto [px, py] = space.to_display(saved_pts[i], saved_pts[i + 1]);
+        m.points.emplace_back(map_x(px), map_y(py));
     }
 
     // Prefer the standard geometry, which reflects edits to individual points.
     if (native && subtype == FPDF_ANNOT_LINE) {
         FS_POINTF a{}, b{};
         if (!FPDFAnnot_GetLine(annot, &a, &b)) return false;
-        m.rect = PdfRect{a.x, a.y, b.x, b.y};
+        m.rect = space.to_display(PdfRect{a.x, a.y, b.x, b.y});
     } else if (native && subtype == FPDF_ANNOT_POLYGON) {
         const unsigned long n = FPDFAnnot_GetVertices(annot, nullptr, 0);
         std::vector<FS_POINTF> v(n);
         if (n < 3 || FPDFAnnot_GetVertices(annot, v.data(), n) != n) return false;
+        for (auto& p : v) std::tie(p.x, p.y) = space.to_display(p.x, p.y);
         if (m.kind == MarkupKind::AreaPolygon) {
             m.points.clear();
             for (const auto& p : v) m.points.emplace_back(p.x, p.y);
@@ -802,6 +853,7 @@ bool read_markup_annotation(FPDF_DOCUMENT, FPDF_PAGE, FPDF_ANNOTATION annot, int
         const unsigned long n = FPDFAnnot_GetInkListPath(annot, 0, nullptr, 0);
         std::vector<FS_POINTF> v(n);
         if (n < 2 || FPDFAnnot_GetInkListPath(annot, 0, v.data(), n) != n) return false;
+        for (auto& p : v) std::tie(p.x, p.y) = space.to_display(p.x, p.y);
         m.points.clear();
         for (const auto& p : v) m.points.emplace_back(p.x, p.y);
     }
