@@ -2,6 +2,7 @@
 // Compiled into hb_pdf_tests; called from main() in pdf_core_tests.cpp.
 
 #include "hb/pdf/document.hpp"
+#include "hb/pdf/recovery.hpp"
 
 #include "fpdf_annot.h"
 #include "fpdf_edit.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -143,6 +145,89 @@ int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesy
     add(MarkupKind::MeasureLine, {60, 405, 280, 405}, "12'-0\"");
     add(MarkupKind::AreaPolygon, {}, "100.0 sq ft").points = {{60, 430}, {220, 430}, {220, 540}, {60, 540}};
     add(MarkupKind::CountPin, {188, 438, 210, 460}, "7").group = "VAV boxes, L3";
+
+    { // Undo steps share a pasted picture instead of copying it.
+        const auto step = ms;
+        CHECK(!ms[0].stamp_bitmap.empty() && step[0].stamp_bitmap.shares_with(ms[0].stamp_bitmap));
+    }
+    { // Unsaved work comes back exactly, and a damaged file is refused.
+        UnsavedWork work;
+        work.source = std::filesystem::path(u8"C:/Sets/Pl\u00e4ne/set.pdf");
+        work.page_index = 3;
+        work.known_uids = {"a", "b"};
+        work.markups = ms;
+        const auto file = tmp / "deeper" / "work.hbunsaved";
+        CHECK(write_unsaved_work(file, work));
+        UnsavedWork back;
+        CHECK(read_unsaved_work(file, back));
+        CHECK(back.source == work.source && back.page_index == 3 && back.known_uids == work.known_uids);
+        CHECK(same_markups(back.markups, ms));
+        back.markups[1].text += "x";
+        CHECK(!same_markups(back.markups, ms));
+
+        std::vector<char> data;
+        {
+            std::ifstream in(file, std::ios::binary);
+            data.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        const auto bad = tmp / "bad.hbunsaved";
+        const std::size_t step = std::max<std::size_t>(1, data.size() / 200);
+        for (std::size_t cut = 0; cut < data.size(); cut += step) { // cut off at any place
+            std::ofstream(bad, std::ios::binary).write(data.data(), static_cast<std::streamsize>(cut));
+            CHECK(!read_unsaved_work(bad, back));
+        }
+        for (std::size_t at = 0; at < std::min<std::size_t>(data.size(), 160); ++at) { // must not crash
+            auto broken = data;
+            broken[at] = static_cast<char>(0xFF);
+            std::ofstream(bad, std::ios::binary).write(broken.data(), static_cast<std::streamsize>(broken.size()));
+            (void)read_unsaved_work(bad, back);
+        }
+    }
+    { // Only files of copies that are no longer running are offered.
+        const auto folder = tmp / "recovery";
+        RecoveryFile here(folder);
+        UnsavedWork work;
+        work.markups = ms;
+        CHECK(here.leftovers().empty());
+        CHECK(here.write(work) && here.finish() && std::filesystem::exists(here.path()));
+        std::filesystem::path left;
+        {
+            RecoveryFile other(folder);
+            CHECK(other.path() != here.path());
+            CHECK(other.write(work) && other.finish());
+            CHECK(here.leftovers().empty() && other.leftovers().empty());
+            left = other.path();
+        }
+        CHECK(here.leftovers().size() == 1 && here.leftovers()[0] == left);
+        here.remove();
+        CHECK(!std::filesystem::exists(here.path()));
+    }
+    { // Merging keeps ours, adds what others added, and does not bring back what we deleted.
+        std::vector<MarkupItem> mine = {ms[1]}, disk = {ms[1], ms[2], ms[3]};
+        disk[0].text = "changed elsewhere";
+        const auto merged = merge_markups(mine, {ms[1].uid, ms[2].uid}, disk);
+        CHECK(merged.size() == 2 && merged[0].text == ms[1].text && merged[1].uid == ms[3].uid);
+    }
+    { // Saving into the copy again and again, then deleting a markup, leaves the right list behind.
+        PdfDocument work;
+        const auto copy = tmp / "continued.pdf";
+        CHECK(work.open(src_pdf, &err));
+        CHECK(work.save_copy(copy, {ms[1], ms[2]}, &err));
+        work.continue_in(copy);
+        CHECK(work.path() == copy && !work.has_changed_on_disk());
+        CHECK(work.save_copy(copy, {ms[2], ms[4]}, &err));
+        work.continue_in(copy);
+        CHECK(!work.has_changed_on_disk());
+        PdfDocument again;
+        CHECK(again.open(copy, &err) && again.saved_markups().size() == 2);
+        CHECK(again.saved_markups()[0].uid == ms[2].uid && again.saved_markups()[1].uid == ms[4].uid);
+
+        // A file that cannot be opened leaves the current one open.
+        std::ofstream(tmp / "broken.pdf") << "not a pdf";
+        CHECK(!again.open(tmp / "broken.pdf", &err) && !again.open(tmp / "missing.pdf", &err));
+        CHECK(again.is_open() && again.path() == copy && !again.render_page(0, 0.5f).empty());
+        CHECK(again.open(again.path(), &err) && again.saved_markups().size() == 2); // Reload
+    }
     add(MarkupKind::Callout, {300, 200, 380, 250}, "Check this");
 
     const auto marked = tmp / "annots.pdf";

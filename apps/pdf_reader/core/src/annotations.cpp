@@ -864,7 +864,11 @@ bool read_markup_annotation(FPDF_DOCUMENT, FPDF_PAGE page, FPDF_ANNOTATION annot
     if (m.kind != MarkupKind::StampPaste && appearance_color(annot, m.kind, r, g, b)) {
         m.color_rgba = with_rgb(m.color_rgba, r, g, b);
     }
-    if (m.kind == MarkupKind::StampPaste && !read_stamp_bitmap(annot, m.stamp_bitmap)) return false;
+    if (m.kind == MarkupKind::StampPaste) {
+        PageBitmap picture;
+        if (!read_stamp_bitmap(annot, picture)) return false;
+        m.stamp_bitmap = std::move(picture);
+    }
 
     m.uid = get_string(annot, "NM");
     m.text = normalize_text(get_string(annot, "Contents"));
@@ -909,8 +913,9 @@ bool same_markup(const MarkupItem& a, const MarkupItem& b) {
            a.rect.bottom == b.rect.bottom && a.rect.right == b.rect.right && a.rect.top == b.rect.top &&
            a.points == b.points && a.color_rgba == b.color_rgba && a.stroke_width == b.stroke_width &&
            a.font_size == b.font_size && a.text == b.text && a.author == b.author && a.group == b.group &&
-           a.stamp_bitmap.width == b.stamp_bitmap.width && a.stamp_bitmap.height == b.stamp_bitmap.height &&
-           a.stamp_bitmap.bgra == b.stamp_bitmap.bgra;
+           (a.stamp_bitmap.shares_with(b.stamp_bitmap) ||
+            (a.stamp_bitmap->width == b.stamp_bitmap->width && a.stamp_bitmap->height == b.stamp_bitmap->height &&
+             a.stamp_bitmap->bgra == b.stamp_bitmap->bgra));
 }
 
 } // namespace hb::pdf::detail

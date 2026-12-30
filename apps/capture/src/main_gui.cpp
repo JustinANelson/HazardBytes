@@ -1,6 +1,7 @@
 #include "hb/capture/capture.hpp"
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
+#include "hb/ui/dialogs.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
 #include "hb/ui/window.hpp"
@@ -307,7 +308,7 @@ int main(int argc, char** argv) {
             }
             if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S) && !base_img.empty()) {
                 static constexpr SDL_DialogFileFilter kPng[] = {{"PNG Image", "png"}, {"All files", "*"}};
-                SDL_ShowSaveFileDialog(on_save_picked, &save_pick, window, kPng, 2, "capture.png");
+                hb::ui::show_save_dialog(on_save_picked, &save_pick, window, kPng, 2, "capture.png");
             }
         }
 
@@ -354,7 +355,7 @@ int main(int argc, char** argv) {
         hb::ui::same_line_wrap(88.0f, 6.0f);
         if (ImGui::Button("Save PNG")) {
             static constexpr SDL_DialogFileFilter kPng[] = {{"PNG Image", "png"}, {"All files", "*"}};
-            SDL_ShowSaveFileDialog(on_save_picked, &save_pick, window, kPng, 2, "capture.png");
+            hb::ui::show_save_dialog(on_save_picked, &save_pick, window, kPng, 2, "capture.png");
         }
         ImGui::EndDisabled();
         hb::ui::same_line_wrap(72.0f, 6.0f);

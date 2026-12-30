@@ -1,11 +1,13 @@
 #include "hb/pdf/document.hpp"
 #include "hb/pdf/links.hpp"
+#include "hb/pdf/recovery.hpp"
 #include "hb/pdf/render_queue.hpp"
 #include "hb/pdf/view.hpp"
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
 #include "imgui.h"
 #include "imgui_internal.h" // SetKeyOwner
+#include "hb/ui/dialogs.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
 #include "hb/ui/window.hpp"
@@ -21,6 +23,8 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <ctime>
+#include <memory>
 #include <iterator>
 #include <cmath>
 #include <cstdio>
@@ -40,22 +44,28 @@ std::filesystem::path fs_path_from_utf8(std::string_view s) {
     return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
 }
 
+std::string utf8(const std::filesystem::path& p) {
+    const auto s = p.u8string();
+    return {reinterpret_cast<const char*>(s.data()), s.size()};
+}
+
 struct PendingPathPick {
     std::mutex mutex;
     std::string path;
     bool has_value = false;
+    bool cancelled = false;
     SDL_EventType wake_event = SDL_EVENT_USER;
 };
 
 void SDLCALL on_path_picked(void* userdata, const char* const* filelist, int /*filter*/) {
     auto* state = static_cast<PendingPathPick*>(userdata);
-    if (state == nullptr || filelist == nullptr || filelist[0] == nullptr || filelist[0][0] == '\0') {
-        return;
-    }
+    if (state == nullptr) return;
+    const bool chosen = filelist != nullptr && filelist[0] != nullptr && filelist[0][0] != '\0';
     {
         std::lock_guard<std::mutex> lock(state->mutex);
-        state->path = filelist[0];
-        state->has_value = true;
+        if (chosen) state->path = filelist[0];
+        state->has_value = chosen;
+        state->cancelled = !chosen;
     }
     SDL_Event ev{};
     ev.type = state->wake_event;
@@ -496,7 +506,7 @@ struct PdfAppState {
     }
 
     std::string view_file_name() const {
-        std::string name = doc.path().stem().string();
+        std::string name = utf8(doc.path().stem());
         for (const auto& part : parts_in_view) {
             const auto number = part.doc == &doc && part.page_index < static_cast<int>(sheet_names.size())
                                     ? hb::pdf::sheet_number_in(sheet_names[static_cast<std::size_t>(part.page_index)]) : std::string{};
@@ -509,7 +519,7 @@ struct PdfAppState {
         if (parts_in_view.empty() || diff_in_view) return;
         parts_to_export = parts_in_view;
         static constexpr SDL_DialogFileFilter kPdf[] = {{"PDF files", "pdf"}, {"All files", "*"}};
-        SDL_ShowSaveFileDialog(on_path_picked, &export_view_pick, window, kPdf, 2, view_file_name().c_str());
+        hb::ui::show_save_dialog(on_path_picked, &export_view_pick, window, kPdf, 2, view_file_name().c_str());
     }
 
     void copy_view() {
@@ -789,7 +799,7 @@ struct PdfAppState {
     hb::pdf::MarkupItem active_draft{};
 
     // Copy / Paste snapshot clipboard
-    hb::pdf::PageBitmap clip_bitmap;
+    hb::pdf::SharedBitmap clip_bitmap;
     float clip_w_pts = 0.0f;
     float clip_h_pts = 0.0f;
 
@@ -827,6 +837,7 @@ struct PdfAppState {
 
     char search_buf[128]{};
     bool search_match_case = false;
+    bool focus_search = false;
     std::vector<hb::pdf::SearchMatch> search_matches;
     int active_match_idx = -1;
     static constexpr int kMaxMatches = 5000;
@@ -1165,19 +1176,266 @@ struct PdfAppState {
         unsaved_changes = true;
     }
 
-    bool open_file(const std::filesystem::path& p) {
+    // --- Files used before, and where you were in them ---
+    struct Recent {
+        std::string path;
+        int page = 0, rotation = 0;
+        hb::pdf::FitMode fit = hb::pdf::FitMode::Page;
+        hb::pdf::ViewState view;
+    };
+    static constexpr int kMaxRecent = 12;
+    std::vector<Recent> recents;
+    hb::Prefs* prefs = nullptr; // null for screenshots, which leave no traces
+    std::filesystem::path prefs_path;
+
+    // Other windows of the app write the same file, so it is read again before each change.
+    template <class Change> void change_prefs(Change change) {
+        if (prefs == nullptr) return;
+        prefs->load(prefs_path);
+        change(*prefs);
+        prefs->save(prefs_path);
+    }
+    static std::string recent_key(int i) { return "recent_" + std::string(i < 10 ? "0" : "") + std::to_string(i); }
+    void load_recents() {
+        recents.clear();
+        if (prefs == nullptr) return;
+        for (int i = 0; i < kMaxRecent; ++i) {
+            const std::string text = prefs->get_string(recent_key(i));
+            Recent f;
+            int fit = 0, used = 0;
+            if (std::sscanf(text.c_str(), "%d,%d,%d,%f,%f,%f|%n", &f.page, &f.rotation, &fit, &f.view.zoom,
+                            &f.view.pan_x, &f.view.pan_y, &used) != 6 || used <= 0) continue;
+            f.path = text.substr(static_cast<std::size_t>(used));
+            if (f.path.empty() || !std::isfinite(f.view.zoom) || !std::isfinite(f.view.pan_x) || !std::isfinite(f.view.pan_y)) continue;
+            f.fit = static_cast<hb::pdf::FitMode>(std::clamp(fit, 0, 2));
+            f.rotation &= 3;
+            f.view.zoom = hb::pdf::clamp_zoom(f.view.zoom);
+            recents.push_back(std::move(f));
+        }
+    }
+    void store_recents() {
+        for (int i = 0; i < kMaxRecent; ++i) {
+            std::string text;
+            if (i < static_cast<int>(recents.size())) {
+                const auto& f = recents[static_cast<std::size_t>(i)];
+                char numbers[128];
+                std::snprintf(numbers, sizeof(numbers), "%d,%d,%d,%.6f,%.1f,%.1f|", f.page, f.rotation,
+                              static_cast<int>(f.fit), f.view.zoom, f.view.pan_x, f.view.pan_y);
+                text = numbers + f.path;
+            }
+            prefs->set_string(recent_key(i), text);
+        }
+    }
+    static std::string full_name(const std::filesystem::path& p) {
+        std::error_code ec;
+        const auto full = std::filesystem::absolute(p, ec);
+        return utf8((ec ? p : full).lexically_normal());
+    }
+    void remember_file() {
+        if (!doc.is_open()) return;
+        change_prefs([&](hb::Prefs&) {
+            load_recents();
+            const Recent here{full_name(doc.path()), current_page, rotation, fit_mode, view()};
+            std::erase_if(recents, [&](const Recent& f) { return f.path == here.path; });
+            recents.insert(recents.begin(), here);
+            if (recents.size() > static_cast<std::size_t>(kMaxRecent)) recents.resize(static_cast<std::size_t>(kMaxRecent));
+            store_recents();
+        });
+    }
+    void forget_files(const std::string& only = {}) {
+        change_prefs([&](hb::Prefs&) {
+            load_recents();
+            if (only.empty()) recents.clear();
+            else std::erase_if(recents, [&](const Recent& f) { return f.path == only; });
+            store_recents();
+        });
+    }
+
+    // --- Recovery copy of unsaved markups ---
+    std::unique_ptr<hb::pdf::RecoveryFile> recovery; // null for screenshots
+    std::vector<hb::pdf::MarkupItem> recovery_has;   // what the recovery copy holds
+    bool recovery_check = false;                     // something happened since the last look
+    bool recovery_warned = false;
+    std::uint64_t next_recovery = 0;
+    std::vector<std::string> saved_uids; // markups in the file as opened or saved since
+    struct Leftover {
+        std::filesystem::path file;
+        hb::pdf::UnsavedWork work;
+    };
+    std::vector<Leftover> leftovers; // from a run that did not end normally
+    bool open_leftovers = false;
+    int restore_next = -1, discard_asked = -1;
+
+    void drop_recovery() {
+        if (recovery) recovery->remove();
+        recovery_has.clear();
+        next_recovery = 0;
+    }
+    void keep_recovery() {
+        if (!recovery || !recovery_check || !unsaved_changes || !doc.is_open()) {
+            recovery_check = false;
+            return;
+        }
+        if (SDL_GetTicks() < next_recovery) return;
+        next_recovery = SDL_GetTicks() + 5000;
+        name_markups();
+        if (hb::pdf::same_markups(markups, recovery_has)) {
+            recovery_check = false;
+            return;
+        }
+        if (!recovery->write({full_path(doc.path()), 0, current_page, saved_uids, markups})) return; // still busy
+        recovery_has = markups;
+        recovery_check = false;
+        if (!recovery->last_write_worked() && !recovery_warned) {
+            recovery_warned = true;
+            show_toast("Could not write the recovery copy of your markups. Save often.", 10.0);
+        }
+    }
+    static std::filesystem::path full_path(const std::filesystem::path& p) { return fs_path_from_utf8(full_name(p)); }
+    void find_leftovers() {
+        if (!recovery) return;
+        for (const auto& file : recovery->leftovers()) {
+            Leftover l{file, {}};
+            if (hb::pdf::read_unsaved_work(file, l.work)) leftovers.push_back(std::move(l));
+        }
+        open_leftovers = !leftovers.empty();
+    }
+    void restore_leftover(int index) {
+        if (index < 0 || index >= static_cast<int>(leftovers.size())) return;
+        const Leftover l = std::move(leftovers[static_cast<std::size_t>(index)]);
+        leftovers.clear();
+        if (!open_file(l.work.source)) {
+            show_toast("Cannot open " + utf8(l.work.source) + ". Your markups are kept and offered again next time.", 12.0);
+            return;
+        }
+        markups = hb::pdf::merge_markups(l.work.markups, l.work.known_uids, markups);
+        for (auto& m : markups) m.id = next_markup_id++;
+        unsaved_changes = true;
+        go_to_page(l.work.page_index, false);
+        // The old copy goes only once the new one is safely written.
+        if (recovery->write({full_path(doc.path()), 0, current_page, saved_uids, markups}) && recovery->finish()) {
+            recovery_has = markups;
+            std::error_code ec;
+            std::filesystem::remove(l.file, ec);
+        }
+        show_toast("Restored " + std::to_string(markups.size()) + " markups. Save to keep them.", 8.0);
+    }
+
+    // --- Saving, and leaving a document that has unsaved markups ---
+    enum class Next { Nothing, Close, OpenFile };
+    Next next = Next::Nothing;
+    std::filesystem::path next_file, open_next;
+    bool ask_unsaved = false, quit = false;
+    bool save_in_place = false; // the file already holds our markups, so Save writes into it
+    double text_first_until = 0.0;
+    bool editing_text = false;
+
+    static constexpr SDL_DialogFileFilter kPdfFiles[] = {{"PDF files", "pdf"}, {"All files", "*"}};
+    void choose_file(SDL_Window* window) {
+        SDL_ShowOpenFileDialog(on_path_picked, &open_pick, window, kPdfFiles, 2, nullptr, false);
+    }
+    void leave_document(Next what, std::filesystem::path file = {}) {
+        if (editing_text) { // the text being typed would be lost
+            text_first_until = ImGui::GetTime() + 5.0;
+            return;
+        }
+        next = what;
+        next_file = std::move(file);
+        if (unsaved_changes && doc.is_open()) ask_unsaved = true;
+        else go_on();
+    }
+    // Does what was waiting for the save or for the answer to the question.
+    void go_on() {
+        if (next == Next::Close) {
+            remember_file();
+            drop_recovery();
+            quit = true;
+        } else if (next == Next::OpenFile) {
+            open_next = std::move(next_file);
+        }
+        next = Next::Nothing;
+    }
+    bool save_to(const std::filesystem::path& to) {
         std::string err;
-        stop_reading_text();
-        if (!doc.open(p, &err)) {
-            show_toast("Open failed: " + err);
+        name_markups();
+        if (!doc.save_copy(to, markups, &err, false)) {
+            show_toast("Save failed: " + err + (save_in_place ? "  Save as... (Ctrl+Shift+S) writes a new file." : ""), 10.0);
             return false;
         }
+        const bool moved = full_name(to) != full_name(doc.path());
+        const bool first = moved && !save_in_place;
+        if (moved) remember_file(); // the place in the file we are leaving
+        doc.continue_in(to);
+        for (const auto& m : markups) saved_uids.push_back(m.uid);
+        if (moved && !custom_bookmarks.empty()) hb::pdf::save_custom_bookmarks(to, custom_bookmarks);
+        save_in_place = true;
+        unsaved_changes = disk_changed_banner = false;
+        drop_recovery();
+        remember_file();
+        const std::string name = utf8(to.filename());
+        show_toast(!moved ? "Saved " + name
+                          : "Saved. You are now working in " + name + (first ? "; the original is unchanged." : "."), 6.0);
+        return true;
+    }
+    void save(SDL_Window* window, bool choose_name) {
+        if (!doc.is_open()) return;
+        if (save_in_place && !choose_name) {
+            if (doc.has_changed_on_disk()) { // saving would undo somebody else's work
+                disk_changed_banner = true;
+                next = Next::Nothing;
+                show_toast("Not saved: another program changed this file. Click Reload (it keeps your markups), then save.", 12.0);
+            } else if (save_to(doc.path())) {
+                go_on();
+            } else {
+                next = Next::Nothing;
+            }
+            return;
+        }
+        auto name = full_path(doc.path());
+        if (!save_in_place && !utf8(name.stem()).ends_with("_marked")) {
+            name.replace_filename(fs_path_from_utf8(utf8(name.stem()) + "_marked.pdf"));
+        }
+        hb::ui::show_save_dialog(on_path_picked, &save_pick, window, kPdfFiles, 2, utf8(name.make_preferred()).c_str());
+    }
+    void save_as_picked(const std::string& picked) {
+        auto to = fs_path_from_utf8(picked);
+        std::string ext = utf8(to.extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::error_code ec;
+        if (ext != ".pdf") {
+            to += ".pdf";
+            if (std::filesystem::exists(to, ec)) { // the save window only asked about the name without .pdf
+                next = Next::Nothing;
+                show_toast("Not saved: " + utf8(to.filename()) + " already exists. Pick it in the list to replace it.", 10.0);
+                return;
+            }
+        }
+        if (save_to(to)) go_on();
+        else next = Next::Nothing;
+    }
+
+    bool open_file(const std::filesystem::path& file) {
+        const std::filesystem::path p = full_path(file);
+        std::string err;
+        remember_file();
+        stop_reading_text();
+        if (!doc.open(p, &err)) {
+            if (doc.is_open()) start_reading_text(); // the current one stays open
+            show_toast("Cannot open " + utf8(p.filename()) + ": " + err, 8.0);
+            return false;
+        }
+        drop_recovery();
         clear_caches();
         clear_stamp_textures();
         undo_stack.clear();
         redo_stack.clear();
         markups = doc.saved_markups();
-        for (auto& m : markups) m.id = next_markup_id++;
+        saved_uids.clear();
+        for (auto& m : markups) {
+            m.id = next_markup_id++;
+            saved_uids.push_back(m.uid);
+        }
+        save_in_place = !markups.empty();
         counts.clear();
         active_count.clear();
         split_auto_pin = false;
@@ -1201,7 +1459,20 @@ struct PdfAppState {
         spot_page = -1;
         clear_search();
         start_reading_text();
-        show_toast("Opened " + p.filename().string() + " (" + std::to_string(doc.page_count()) + " pages" +
+        for (const auto& f : recents) { // back to where you were
+            if (f.path != utf8(p)) continue;
+            current_page = std::clamp(f.page, 0, std::max(0, doc.page_count() - 1));
+            page_jump_input = current_page + 1;
+            rotation = f.rotation;
+            fit_mode = f.fit;
+            request_fit_page = f.fit == hb::pdf::FitMode::Page;
+            request_fit_width = f.fit == hb::pdf::FitMode::Width;
+            restore_view = f.fit == hb::pdf::FitMode::None;
+            view_to_restore = f.view;
+            break;
+        }
+        remember_file();
+        show_toast("Opened " + utf8(p.filename()) + " (" + std::to_string(doc.page_count()) + " pages" +
                    (markups.empty() ? "" : ", " + std::to_string(markups.size()) + " editable markups") + ")");
         return true;
     }
@@ -1211,17 +1482,15 @@ struct PdfAppState {
     bool reload_file() {
         const auto p = doc.path();
         const bool had_unsaved = unsaved_changes;
+        const bool was_in_place = save_in_place;
+        name_markups();
         const auto mine = markups;
-        std::vector<std::string> known;
-        for (const auto& m : doc.saved_markups()) known.push_back(m.uid);
-        for (const auto& m : mine) known.push_back(m.uid);
+        const auto known = saved_uids;
         if (!open_file(p)) return false;
+        save_in_place = save_in_place || was_in_place;
         if (had_unsaved) {
-            const auto disk = std::move(markups);
-            markups = mine;
-            for (const auto& m : disk) {
-                if (std::find(known.begin(), known.end(), m.uid) == known.end()) markups.push_back(m);
-            }
+            markups = hb::pdf::merge_markups(mine, known, markups);
+            for (auto& m : markups) m.id = next_markup_id++;
             unsaved_changes = true;
         }
         return true;
@@ -1396,14 +1665,14 @@ void draw_markup_on_canvas(PdfAppState& app,
         case hb::pdf::MarkupKind::StampPaste: {
             auto it = app.stamp_textures.find(m.id);
             // Made for the size on screen, once the view and the picture are at rest.
-            const int full_w = m.stamp_bitmap.width, full_h = m.stamp_bitmap.height;
+            const int full_w = m.stamp_bitmap->width, full_h = m.stamp_bitmap->height;
             const std::pair<int, int> size{std::clamp(static_cast<int>(std::lround(nr.width() * zoom)), 1, std::max(1, full_w)),
                                            std::clamp(static_cast<int>(std::lround(nr.height() * zoom)), 1, std::max(1, full_h))};
             const bool have = it != app.stamp_textures.end();
             const bool at_rest = zoom == app.zoom && !app.view_settling && !app.dragging_resize;
             if (!m.stamp_bitmap.empty() && (!have || (at_rest && app.stamp_sizes[m.id] != size))) {
                 const auto smaller = hb::pdf::shrink_drawing(m.stamp_bitmap, size.first, size.second);
-                if (SDL_Texture* t = create_texture_from_bitmap(renderer, smaller.empty() ? m.stamp_bitmap : smaller)) {
+                if (SDL_Texture* t = create_texture_from_bitmap(renderer, smaller.empty() ? m.stamp_bitmap.get() : smaller)) {
                     if (have) app.retired_textures.push_back(it->second);
                     it = app.stamp_textures.insert_or_assign(m.id, t).first;
                     app.stamp_sizes[m.id] = size;
@@ -1601,6 +1870,7 @@ int main(int argc, char** argv) {
     app.wheel_scrolls = prefs.get_bool("wheel_scrolls", true);
     app.load_tool_chest(prefs.get_string("tool_chest"));
     app.show_links = prefs.get_bool("show_links", true);
+    app.prefs_path = prefs_path;
     const int init_w = std::clamp(prefs.get_int("win_w", 1360), 1024, 2560);
     const int init_h = std::clamp(prefs.get_int("win_h", 820), 680, 1600);
 
@@ -1676,6 +1946,12 @@ int main(int argc, char** argv) {
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
 
+    if (screenshot_path.empty() && !demo_verify) {
+        app.prefs = &prefs;
+        app.load_recents();
+        app.recovery = std::make_unique<hb::pdf::RecoveryFile>(prefs_path.parent_path() / "recovery");
+        app.find_leftovers();
+    }
     if (!open_pdf_arg.empty()) app.open_file(fs_path_from_utf8(open_pdf_arg));
     if (side_tab_arg == "bookmarks") app.force_side_tab = 0;
     else if (side_tab_arg == "search") app.force_side_tab = 1;
@@ -1774,25 +2050,29 @@ int main(int argc, char** argv) {
     int idle_frames = screenshot_path.empty() ? 2 : 8;
     int frame_counter = 0;
 
-    while (running) {
+    while (running && !app.quit) {
         const bool has_toast = !app.toast_msg.empty() && ImGui::GetTime() < app.toast_until;
         SDL_Event ev;
         const bool got_ev = !screenshot_path.empty()
                                 ? SDL_PollEvent(&ev)
-                                : ((idle_frames > 0 || has_toast)
-                                       ? SDL_WaitEventTimeout(&ev, idle_frames > 0 ? 16 : 250)
+                                : ((idle_frames > 0 || has_toast || app.recovery_check)
+                                       ? SDL_WaitEventTimeout(&ev, idle_frames > 0 ? 16 : has_toast ? 250 : 1000)
                                        : SDL_WaitEvent(&ev));
+        if (!got_ev && has_toast) needs_redraw = true; // so it goes away by itself
         if (got_ev) {
+            app.recovery_check = true;
             do {
                 ImGui_ImplSDL3_ProcessEvent(&ev);
-                if (ev.type == SDL_EVENT_QUIT) running = false;
-                else if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                         ev.window.windowID == SDL_GetWindowID(window)) running = false;
+                if (ev.type == SDL_EVENT_QUIT || (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                                                  ev.window.windowID == SDL_GetWindowID(window))) {
+                    app.leave_document(PdfAppState::Next::Close);
+                    if (!app.quit && (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0) SDL_RestoreWindow(window);
+                }
                 else if (ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
                     hb::ui::handle_dpi_scale_change(window, 15.0f);
                 }
                 else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data != nullptr) {
-                    app.open_file(fs_path_from_utf8(ev.drop.data));
+                    app.leave_document(PdfAppState::Next::OpenFile, fs_path_from_utf8(ev.drop.data));
                 }
                 needs_redraw = true;
                 idle_frames = 3;
@@ -1807,24 +2087,32 @@ int main(int argc, char** argv) {
             return std::move(p.path);
         };
         if (std::string op = take_pick(app.open_pick); !op.empty()) {
-            app.open_file(fs_path_from_utf8(op));
+            app.leave_document(PdfAppState::Next::OpenFile, fs_path_from_utf8(op));
             needs_redraw = true;
         }
-        if (std::string sp = take_pick(app.save_pick); !sp.empty() && app.doc.is_open()) {
-            std::string err;
-            app.name_markups();
-            app.show_toast(app.doc.save_copy(fs_path_from_utf8(sp), app.markups, &err, false)
-                               ? ("Saved PDF: " + sp)
-                               : ("Save failed: " + err));
-            if (err.empty()) app.unsaved_changes = false;
+        if (!app.open_next.empty()) {
+            const auto file = std::exchange(app.open_next, {});
+            app.open_file(file);
             needs_redraw = true;
+        }
+        if (app.restore_next >= 0) {
+            app.restore_leftover(std::exchange(app.restore_next, -1));
+            needs_redraw = true;
+        }
+        app.keep_recovery();
+        if (std::string sp = take_pick(app.save_pick); !sp.empty() && app.doc.is_open()) {
+            app.save_as_picked(sp);
+            needs_redraw = true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(app.save_pick.mutex);
+            if (std::exchange(app.save_pick.cancelled, false)) app.next = PdfAppState::Next::Nothing; // stay here
         }
         if (std::string fp = take_pick(app.save_flat_pick); !fp.empty() && app.doc.is_open()) {
             std::string err;
             app.show_toast(app.doc.save_copy(fs_path_from_utf8(fp), app.markups, &err, true)
-                               ? ("Saved Flattened Submittal PDF: " + fp)
-                               : ("Flatten save failed: " + err));
-            if (err.empty()) app.unsaved_changes = false;
+                               ? ("Saved flattened copy: " + fp + (app.unsaved_changes ? "  -  your editable markups still need saving" : ""))
+                               : ("Flatten save failed: " + err), 8.0);
             needs_redraw = true;
         }
         if (std::string cp = take_pick(app.compare_pick); !cp.empty()) {
@@ -1836,7 +2124,7 @@ int main(int argc, char** argv) {
                 app.diff_overlay = true;
                 app.split_view = false;
                 app.request_fit_page = true;
-                app.show_toast("Comparing against: " + fs_path_from_utf8(cp).filename().string());
+                app.show_toast("Comparing against: " + utf8(fs_path_from_utf8(cp).filename()));
             } else {
                 app.show_toast("Compare open failed: " + err);
             }
@@ -1866,7 +2154,7 @@ int main(int argc, char** argv) {
             needs_redraw = true;
         }
         if (std::string md_p = take_pick(app.export_md_pick); !md_p.empty()) {
-            app.show_toast(hb::pdf::export_markups_markdown(app.markups, app.doc.path().filename().string(), fs_path_from_utf8(md_p))
+            app.show_toast(hb::pdf::export_markups_markdown(app.markups, utf8(app.doc.path().filename()), fs_path_from_utf8(md_p))
                                ? ("Exported markups MD: " + md_p)
                                : "Markup Markdown export failed.");
             needs_redraw = true;
@@ -1881,8 +2169,8 @@ int main(int argc, char** argv) {
         if (std::string mp = take_pick(app.merge_open_pick); !mp.empty() && app.doc.is_open()) {
             app.pending_merge_src = fs_path_from_utf8(mp);
             static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
-            std::string def = app.doc.path().stem().string() + "_merged.pdf";
-            SDL_ShowSaveFileDialog(on_path_picked, &app.merge_save_pick, window, kPdfFilter, 2, def.c_str());
+            std::string def = utf8(app.doc.path().stem()) + "_merged.pdf";
+            hb::ui::show_save_dialog(on_path_picked, &app.merge_save_pick, window, kPdfFilter, 2, def.c_str());
         }
         if (std::string mo = take_pick(app.merge_save_pick); !mo.empty() && app.doc.is_open() && !app.pending_merge_src.empty()) {
             std::string err;
@@ -1927,6 +2215,14 @@ int main(int argc, char** argv) {
             const bool alt = io.KeyAlt && !io.KeyCtrl && !io.WantTextInput;
             if ((alt && ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) || ImGui::IsMouseClicked(3)) app.step_history(app.places_back, app.places_forward);
             if ((alt && ImGui::IsKeyPressed(ImGuiKey_RightArrow)) || ImGui::IsMouseClicked(4)) app.step_history(app.places_forward, app.places_back);
+        }
+        if (!popup_open && io.KeyCtrl && !io.KeyAlt) { // these also work while the cursor is in a search box
+            if (ImGui::IsKeyPressed(ImGuiKey_O, false)) app.choose_file(window);
+            if (ImGui::IsKeyPressed(ImGuiKey_S, false)) app.save(window, io.KeyShift);
+            if (ImGui::IsKeyPressed(ImGuiKey_F, false) && app.doc.is_open()) {
+                app.show_sidebar = app.focus_search = true;
+                app.force_side_tab = 1;
+            }
         }
         if (!io.WantTextInput && !popup_open && app.doc.is_open()) {
             if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_C, false)) {
@@ -2028,7 +2324,7 @@ int main(int argc, char** argv) {
         // --- Brand Header ---
         {
             const std::string sub = app.doc.is_open()
-                                        ? (app.doc.path().filename().string() + (app.unsaved_changes ? "  [Unsaved]" : ""))
+                                        ? (utf8(app.doc.path().filename()) + (app.unsaved_changes ? "  [Unsaved]" : ""))
                                         : (std::string("v") + hb::kVersion + "  -  Construction-Doc Viewer & Markup");
             hb::ui::draw_brand_header("PDF", sub.c_str(), hb::ui::kAccentPdf, app.portable, app.dark_theme);
         }
@@ -2040,26 +2336,35 @@ int main(int argc, char** argv) {
             const float bar_w = ImGui::GetContentRegionAvail().x;
 
             bar.begin("files");
-            if (ImGui::Button("Open")) {
-                static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
-                SDL_ShowOpenFileDialog(on_path_picked, &app.open_pick, window, kPdfFilter, 2, nullptr, false);
-            }
+            if (ImGui::Button("Open")) app.choose_file(window);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ctrl+O. Recent files are in the More menu.");
             ImGui::SameLine(0.0f, 4.0f);
             ImGui::BeginDisabled(!app.doc.is_open());
-            if (ImGui::Button(app.unsaved_changes ? "Save *" : "Save")) {
-                static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
-                std::string def = app.doc.path().stem().string();
-                if (!def.ends_with("_marked")) def += "_marked";
-                def += ".pdf";
-                SDL_ShowSaveFileDialog(on_path_picked, &app.save_pick, window, kPdfFilter, 2, def.c_str());
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Saves markups as standard PDF annotations, editable here and in other PDF editors");
+            if (ImGui::Button(app.unsaved_changes ? "Save *###save" : "Save###save")) app.save(window, false);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && app.doc.is_open()) {
+                if (app.save_in_place) ImGui::SetTooltip("Ctrl+S. Saves into %s", utf8(app.doc.path().filename()).c_str());
+                else ImGui::SetTooltip("Ctrl+S. The first time you choose a name, so the original stays unchanged.\n"
+                                       "Markups stay editable here and in other PDF editors.");
             }
             ImGui::SameLine(0.0f, 4.0f);
             if (ImGui::Button("More")) ImGui::OpenPopup("MoreMenu");
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copy or export the view, flatten, edit pages, compare files, settings");
             if (ImGui::BeginPopup("MoreMenu")) {
+                if (ImGui::MenuItem("Save as...", "Ctrl+Shift+S")) app.save(window, true);
+                if (ImGui::BeginMenu("Recent files", !app.recents.empty())) {
+                    for (std::size_t i = 0; i < app.recents.size(); ++i) {
+                        const auto& f = app.recents[i];
+                        const auto file = fs_path_from_utf8(f.path);
+                        ImGui::PushID(static_cast<int>(i));
+                        if (ImGui::MenuItem(utf8(file.filename()).c_str())) app.leave_document(PdfAppState::Next::OpenFile, file);
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\nPage %d", f.path.c_str(), f.page + 1);
+                        ImGui::PopID();
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Clear this list")) app.forget_files();
+                    ImGui::EndMenu();
+                }
+                ImGui::Separator();
                 ImGui::TextDisabled("Copy and export");
                 if (ImGui::MenuItem("Copy this view", "Ctrl+Shift+C")) app.copy_view();
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copies what you see, with markups, as a picture to paste elsewhere");
@@ -2071,13 +2376,13 @@ int main(int argc, char** argv) {
                 }
                 if (ImGui::MenuItem("Whole sheet as PNG...")) {
                     static constexpr SDL_DialogFileFilter kPngFilter[] = {{"PNG image", "png"}, {"All files", "*"}};
-                    std::string def = app.doc.path().stem().string() + "_p" + std::to_string(app.current_page + 1) + ".png";
-                    SDL_ShowSaveFileDialog(on_path_picked, &app.export_png_pick, window, kPngFilter, 2, def.c_str());
+                    std::string def = utf8(app.doc.path().stem()) + "_p" + std::to_string(app.current_page + 1) + ".png";
+                    hb::ui::show_save_dialog(on_path_picked, &app.export_png_pick, window, kPngFilter, 2, def.c_str());
                 }
                 if (ImGui::MenuItem("Save flattened copy...")) {
                     static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
-                    std::string def = app.doc.path().stem().string() + "_submittal_flat.pdf";
-                    SDL_ShowSaveFileDialog(on_path_picked, &app.save_flat_pick, window, kPdfFilter, 2, def.c_str());
+                    std::string def = utf8(app.doc.path().stem()) + "_submittal_flat.pdf";
+                    hb::ui::show_save_dialog(on_path_picked, &app.save_flat_pick, window, kPdfFilter, 2, def.c_str());
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Submittal Mode: burns all markups permanently into page content");
                 ImGui::Separator();
@@ -2539,8 +2844,7 @@ int main(int argc, char** argv) {
                 }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Brings back removed ones and keeps your own");
                 if (changed && screenshot_path.empty()) {
-                    prefs.set_string("tool_chest", app.tool_chest_text());
-                    prefs.save(prefs_path);
+                    app.change_prefs([&](hb::Prefs& p) { p.set_string("tool_chest", app.tool_chest_text()); });
                 }
                 ImGui::EndPopup();
             }
@@ -2697,6 +3001,7 @@ int main(int argc, char** argv) {
                 if (ImGui::BeginTabItem("Search", nullptr, app.force_side_tab == 1 ? ImGuiTabItemFlags_SetSelected : 0)) {
                     if (app.force_side_tab == 1) app.force_side_tab = -1;
                     ImGui::SetNextItemWidth(-64.0f);
+                    if (std::exchange(app.focus_search, false)) ImGui::SetKeyboardFocusHere();
                     const bool enter = ImGui::InputTextWithHint(
                         "##find", "Search text...", app.search_buf, sizeof(app.search_buf),
                         ImGuiInputTextFlags_EnterReturnsTrue);
@@ -2793,14 +3098,14 @@ int main(int argc, char** argv) {
                     ImGui::BeginDisabled(app.markups.empty());
                     if (hb::ui::compact_button("Export CSV")) {
                         static constexpr SDL_DialogFileFilter kCsv[] = {{"CSV files", "csv"}, {"All files", "*"}};
-                        std::string def = (app.doc.is_open() ? app.doc.path().stem().string() : std::string("doc")) + "_markups.csv";
-                        SDL_ShowSaveFileDialog(on_path_picked, &app.export_csv_pick, window, kCsv, 2, def.c_str());
+                        std::string def = (app.doc.is_open() ? utf8(app.doc.path().stem()) : std::string("doc")) + "_markups.csv";
+                        hb::ui::show_save_dialog(on_path_picked, &app.export_csv_pick, window, kCsv, 2, def.c_str());
                     }
                     ImGui::SameLine(0.0f, 4.0f);
                     if (hb::ui::compact_button("Export MD")) {
                         static constexpr SDL_DialogFileFilter kMd[] = {{"Markdown", "md"}, {"All files", "*"}};
-                        std::string def = (app.doc.is_open() ? app.doc.path().stem().string() : std::string("doc")) + "_markups.md";
-                        SDL_ShowSaveFileDialog(on_path_picked, &app.export_md_pick, window, kMd, 2, def.c_str());
+                        std::string def = (app.doc.is_open() ? utf8(app.doc.path().stem()) : std::string("doc")) + "_markups.md";
+                        hb::ui::show_save_dialog(on_path_picked, &app.export_md_pick, window, kMd, 2, def.c_str());
                     }
                     ImGui::EndDisabled();
 
@@ -2926,7 +3231,7 @@ int main(int argc, char** argv) {
             if (app.compare_doc.is_open()) {
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(ImVec4(0.95f, 0.56f, 0.98f, 1.0f), "COMPARE: %s P.%d",
-                                   app.compare_doc.path().filename().string().c_str(), ref_page + 1);
+                                   utf8(app.compare_doc.path().filename()).c_str(), ref_page + 1);
             } else {
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme), "LEFT");
@@ -3087,6 +3392,38 @@ int main(int argc, char** argv) {
             if (!app.doc.is_open()) {
                 ImGui::SetCursorPos(ImVec2(24.0f, 24.0f));
                 ImGui::TextDisabled("Open a PDF (or drag & drop one onto this window) to view, compare, search, bookmark, copy/paste sections, measure, and mark up.");
+                if (!app.recents.empty()) {
+                    ImGui::SetCursorPos(ImVec2(24.0f, 68.0f));
+                    ImGui::TextUnformatted("Recent files");
+                    std::string forget;
+                    for (std::size_t i = 0; i < app.recents.size(); ++i) {
+                        const auto& f = app.recents[i];
+                        const auto file = fs_path_from_utf8(f.path);
+                        ImGui::PushID(static_cast<int>(i));
+                        ImGui::SetCursorPosX(24.0f);
+                        const ImVec2 at = ImGui::GetCursorScreenPos();
+                        const float row_h = ImGui::GetTextLineHeight() * 2.0f + 14.0f;
+                        const float row_w = std::max(120.0f, std::min(ImGui::GetWindowWidth() - 48.0f, 720.0f));
+                        if (ImGui::Selectable("##recent", false, 0, ImVec2(row_w, row_h))) {
+                            app.leave_document(PdfAppState::Next::OpenFile, file);
+                        }
+                        if (ImGui::BeginPopupContextItem("recent_menu")) {
+                            if (ImGui::MenuItem("Remove from this list")) forget = f.path;
+                            ImGui::EndPopup();
+                        }
+                        ImDrawList* row = ImGui::GetWindowDrawList();
+                        row->PushClipRect(at, ImVec2(at.x + row_w, at.y + row_h), true);
+                        const std::string name = utf8(file.filename()) + "   (page " + std::to_string(f.page + 1) + ")";
+                        row->AddText(ImVec2(at.x + 8.0f, at.y + 5.0f), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
+                        row->AddText(ImVec2(at.x + 8.0f, at.y + 8.0f + ImGui::GetTextLineHeight()),
+                                     ImGui::GetColorU32(ImGuiCol_TextDisabled), utf8(file.parent_path()).c_str());
+                        row->PopClipRect();
+                        ImGui::PopID();
+                    }
+                    if (!forget.empty()) app.forget_files(forget);
+                    ImGui::SetCursorPosX(24.0f);
+                    if (ImGui::Button("Clear this list")) app.forget_files();
+                }
             } else {
                 app.doc.page_size_pts(app.current_page, app.page_w_pts, app.page_h_pts);
                 const float disp_w_pts = (app.rotation == 1 || app.rotation == 3) ? app.page_h_pts : app.page_w_pts;
@@ -3598,10 +3935,10 @@ int main(int argc, char** argv) {
 
         // Scale Calibration modal
         if (app.open_cal_modal) {
-            ImGui::OpenPopup("CalibrateScale");
+            ImGui::OpenPopup("Set scale");
             app.open_cal_modal = false;
         }
-        if (ImGui::BeginPopupModal("CalibrateScale", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::BeginPopupModal("Set scale", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::Text("Enter the real-world length of the line you drew (%.1f pts):", app.pending_cal_dist_pts);
             ImGui::SetNextItemWidth(120.0f);
             ImGui::InputFloat("##cal_val", &app.cal_input_value, 1.0f, 5.0f, "%.2f");
@@ -3622,10 +3959,10 @@ int main(int argc, char** argv) {
 
         // Page Organizer modal (Extract / Merge)
         if (app.open_pages_modal) {
-            ImGui::OpenPopup("PageOrganizer");
+            ImGui::OpenPopup("Extract or merge pages");
             app.open_pages_modal = false;
         }
-        if (ImGui::BeginPopupModal("PageOrganizer", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::BeginPopupModal("Extract or merge pages", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::Text("Current document: %d page%s", app.doc.page_count(), app.doc.page_count() == 1 ? "" : "s");
             ImGui::Separator();
             ImGui::TextUnformatted("Extract sheet range (e.g. \"1\" or \"1,3-5\"):");
@@ -3633,8 +3970,8 @@ int main(int argc, char** argv) {
             ImGui::InputText("##range", app.extract_range_buf, sizeof(app.extract_range_buf));
             if (ImGui::Button("Extract to PDF...")) {
                 static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
-                std::string def = app.doc.path().stem().string() + "_extracted.pdf";
-                SDL_ShowSaveFileDialog(on_path_picked, &app.extract_save_pick, window, kPdfFilter, 2, def.c_str());
+                std::string def = utf8(app.doc.path().stem()) + "_extracted.pdf";
+                hb::ui::show_save_dialog(on_path_picked, &app.extract_save_pick, window, kPdfFilter, 2, def.c_str());
             }
             ImGui::Separator();
             if (ImGui::Button("Merge Another PDF...")) {
@@ -3648,10 +3985,10 @@ int main(int argc, char** argv) {
 
         // Text / Comment input modal
         if (app.open_text_editor) {
-            ImGui::OpenPopup("EditMarkupText");
+            ImGui::OpenPopup("Edit text");
             app.open_text_editor = false;
         }
-        if (ImGui::BeginPopupModal("EditMarkupText", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::BeginPopupModal("Edit text", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             auto* m = app.find_markup(app.edit_markup_id);
             ImGui::Text("%s", (m && m->kind == hb::pdf::MarkupKind::CommentNote)
                                   ? "Enter comment / note:" : "Enter text to place on page:");
@@ -3679,10 +4016,92 @@ int main(int argc, char** argv) {
             }
             ImGui::SameLine();
             ImGui::TextDisabled("Ctrl+Enter applies, Esc cancels");
+            if (ImGui::GetTime() < app.text_first_until) {
+                ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme), "Apply or cancel this text first.");
+            }
+            ImGui::EndPopup();
+        }
+        app.editing_text = app.open_text_editor || ImGui::IsPopupOpen("Edit text");
+
+        // Leaving with unsaved markups
+        const ImVec2 middle = ImGui::GetMainViewport()->GetCenter();
+        if (std::exchange(app.ask_unsaved, false)) ImGui::OpenPopup("Unsaved markups");
+        ImGui::SetNextWindowPos(middle, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal("Unsaved markups", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            const bool closing = app.next == PdfAppState::Next::Close;
+            ImGui::Text("%s has markups that are not saved.", utf8(app.doc.path().filename()).c_str());
+            ImGui::Text("Save them before %s?", closing ? "closing" : "opening another file");
+            ImGui::Spacing();
+            const bool enter = !ImGui::IsWindowAppearing() &&
+                               (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+            ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
+            const bool save = ImGui::Button(app.save_in_place ? "Save" : "Save...", ImVec2(110, 0));
+            ImGui::PopStyleColor(2);
+            if (save || enter) {
+                ImGui::CloseCurrentPopup();
+                app.save(window, false); // carries on once it is saved
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Don't save", ImVec2(110, 0))) {
+                ImGui::CloseCurrentPopup();
+                app.go_on();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(110, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                ImGui::CloseCurrentPopup();
+                app.next = PdfAppState::Next::Nothing;
+            }
+            ImGui::EndPopup();
+        }
+
+        // Work left behind by a crash
+        if (std::exchange(app.open_leftovers, false)) ImGui::OpenPopup("Unsaved markups found");
+        ImGui::SetNextWindowPos(middle, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal("Unsaved markups found", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("The app did not close normally. These markups were not saved:");
+            int discard = -1;
+            for (int i = 0; i < static_cast<int>(app.leftovers.size()); ++i) {
+                const auto& l = app.leftovers[static_cast<std::size_t>(i)];
+                ImGui::PushID(i);
+                ImGui::Separator();
+                const auto when = static_cast<std::time_t>(l.work.written_at);
+                char time_text[64] = "";
+                if (const std::tm* t = std::localtime(&when)) std::strftime(time_text, sizeof(time_text), "%b %d, %H:%M", t);
+                ImGui::TextUnformatted(utf8(l.work.source.filename()).c_str());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", utf8(l.work.source).c_str());
+                ImGui::TextDisabled("%zu markup%s, %s", l.work.markups.size(), l.work.markups.size() == 1 ? "" : "s", time_text);
+                if (ImGui::Button("Restore", ImVec2(110, 0))) {
+                    app.restore_next = i;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button(app.discard_asked == i ? "Really delete?###discard" : "Delete###discard", ImVec2(130, 0))) {
+                    if (app.discard_asked == i) discard = i;
+                    else app.discard_asked = i;
+                }
+                ImGui::PopID();
+            }
+            if (discard >= 0) {
+                std::error_code ec;
+                std::filesystem::remove(app.leftovers[static_cast<std::size_t>(discard)].file, ec);
+                app.leftovers.erase(app.leftovers.begin() + discard);
+                app.discard_asked = -1;
+            }
+            ImGui::Separator();
+            if (ImGui::Button("Decide later", ImVec2(130, 0)) || app.leftovers.empty()) {
+                app.leftovers.clear();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("Anything you leave is offered again next time.");
             ImGui::EndPopup();
         }
 
         static constexpr hb::ui::ShortcutEntry kPdfKeys[] = {
+            {"Ctrl+O", "Open a file"},
+            {"Ctrl+S / Ctrl+Shift+S", "Save / Save as"},
+            {"Ctrl+F", "Search"},
             {"Ctrl+Z / Ctrl+Y", "Undo / Redo markups"},
             {"Ctrl+B", "Show or hide the side panel"},
             {"Ctrl+Shift+C", "Copy the current view as a picture"},
@@ -3716,7 +4135,7 @@ int main(int argc, char** argv) {
             ImGui::TextColored(hb::ui::accent_fg(hb::ui::kAccentPdf, app.dark_theme), "%s", app.toast_msg.c_str());
         } else if (app.doc.is_open()) {
             ImGui::Text("%s  ·  %.1f x %.1f in  ·  Scale: %.1f pts/%s  ·  %zu markup%s%s",
-                        app.doc.path().filename().string().c_str(),
+                        utf8(app.doc.path().filename()).c_str(),
                         app.page_w_pts / 72.0f, app.page_h_pts / 72.0f,
                         app.pts_per_unit, app.measure_metric ? "m" : "ft",
                         app.markups.size(), app.markups.size() == 1 ? "" : "s",
@@ -3746,6 +4165,7 @@ int main(int argc, char** argv) {
     }
 
     if (screenshot_path.empty()) {
+        prefs.load(prefs_path); // other windows may have changed it
         prefs.set_bool("dark_theme", app.dark_theme);
         prefs.set_bool("wheel_scrolls", app.wheel_scrolls);
         prefs.set_bool("show_links", app.show_links);

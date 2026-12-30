@@ -1,6 +1,7 @@
 #include "hb/serial/serial.hpp"
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
+#include "hb/ui/dialogs.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
 #include "hb/ui/window.hpp"
@@ -541,7 +542,7 @@ int main(int argc, char** argv) {
         ImGui::SameLine(0.0f, 12.0f);
         if (hb::ui::compact_button("Save Log...")) {
             static const SDL_DialogFileFilter filters[] = {{"Log files", "log;txt"}};
-            SDL_ShowSaveFileDialog(on_save_picked, &save_pick, window, filters, 1, "serial_session.log");
+            hb::ui::show_save_dialog(on_save_picked, &save_pick, window, filters, 1, "serial_session.log");
         }
         ImGui::SameLine(0.0f, 6.0f);
         if (hb::ui::compact_button("Clear")) {

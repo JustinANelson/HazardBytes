@@ -262,9 +262,9 @@ void build_markup_objects(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
             if (m.stamp_bitmap.empty() || nr.width() < 1.0f || nr.height() < 1.0f) {
                 break;
             }
-            const int bw = m.stamp_bitmap.width;
-            const int bh = m.stamp_bitmap.height;
-            std::vector<std::uint8_t> copy_buf = m.stamp_bitmap.bgra;
+            const int bw = m.stamp_bitmap->width;
+            const int bh = m.stamp_bitmap->height;
+            std::vector<std::uint8_t> copy_buf = m.stamp_bitmap->bgra;
             FPDF_BITMAP bmp = FPDFBitmap_CreateEx(bw, bh, FPDFBitmap_BGRA, copy_buf.data(), bw * 4);
             if (bmp == nullptr) {
                 break;
@@ -602,7 +602,6 @@ PdfDocument::~PdfDocument() {
 
 bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out, bool import_markups) {
     std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
-    close();
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) {
         if (error_out != nullptr) *error_out = "Unable to open PDF file.";
@@ -614,17 +613,15 @@ bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out
         return false;
     }
     in.seekg(0, std::ios::beg);
-    file_bytes_.resize(static_cast<std::size_t>(sz));
-    if (!in.read(reinterpret_cast<char*>(file_bytes_.data()), sz)) {
-        file_bytes_.clear();
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), sz)) {
         if (error_out != nullptr) *error_out = "Failed to read PDF bytes.";
         return false;
     }
 
-    FPDF_DOCUMENT d = FPDF_LoadMemDocument(file_bytes_.data(), static_cast<int>(file_bytes_.size()), nullptr);
+    FPDF_DOCUMENT d = FPDF_LoadMemDocument(bytes.data(), static_cast<int>(bytes.size()), nullptr);
     if (d == nullptr) {
         const unsigned long err = FPDF_GetLastError();
-        file_bytes_.clear();
         if (error_out != nullptr) {
             *error_out = (err == FPDF_ERR_PASSWORD)
                              ? "PDF is password-protected."
@@ -633,6 +630,9 @@ bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out
         return false;
     }
 
+    const std::filesystem::path opened = path; // close() clears path_, which `path` may refer to
+    close();
+    file_bytes_ = std::move(bytes); // the data itself stays where PDFium is reading it
     doc_ = d;
     page_count_ = FPDF_GetPageCount(d);
     page_sizes_.assign(static_cast<std::size_t>(std::max(0, page_count_)), {0.0f, 0.0f});
@@ -640,10 +640,7 @@ bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out
         FS_SIZEF size{};
         if (FPDF_GetPageSizeByIndexF(d, i, &size)) page_sizes_[static_cast<std::size_t>(i)] = {size.width, size.height};
     }
-    path_ = path;
-    std::error_code mt_ec;
-    loaded_mtime_ = std::filesystem::last_write_time(path, mt_ec);
-    has_loaded_mtime_ = !mt_ec;
+    continue_in(opened);
 
     if (import_markups && may_contain_markups(file_bytes_)) {
         const int pages = FPDF_GetPageCount(d);
@@ -675,6 +672,13 @@ void PdfDocument::close() {
     page_sizes_.clear();
     path_.clear();
     has_loaded_mtime_ = false;
+}
+
+void PdfDocument::continue_in(const std::filesystem::path& saved_copy) {
+    path_ = saved_copy;
+    std::error_code ec;
+    loaded_mtime_ = std::filesystem::last_write_time(path_, ec);
+    has_loaded_mtime_ = !ec;
 }
 
 bool PdfDocument::has_changed_on_disk() const {

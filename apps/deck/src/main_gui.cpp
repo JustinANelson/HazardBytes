@@ -305,7 +305,7 @@ struct DeckApp {
             hb::deck::HealthState::Down, -1, "TCP 9100 closed");
 
         add({"d7", "HazardBytes Suite", "Projects", "Project", "", 22, "", "", 0,
-             "https://github.com/JustinANelson/HazardBytes", "", "C:\\Users\\jnels\\Projects\\HazardBytes",
+             "https://github.com/JustinANelson/HazardBytes", "", "C:\\Projects\\HazardBytes",
              "ctest --test-dir build/portable-release --output-on-failure", "",
              "Monorepo for all portable C++20 desktop utilities.",
              {"cmake --build --preset portable-release",

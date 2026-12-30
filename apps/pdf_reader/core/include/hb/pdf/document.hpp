@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,6 +17,24 @@ struct PageBitmap {
     std::vector<std::uint8_t> bgra; // tightly packed width * height * 4
 
     bool empty() const noexcept { return width <= 0 || height <= 0 || bgra.empty(); }
+};
+
+// A picture that never changes. Copies, such as those in the undo steps, share one piece of memory.
+class SharedBitmap {
+public:
+    SharedBitmap() = default;
+    SharedBitmap(PageBitmap picture) : picture_(std::make_shared<const PageBitmap>(std::move(picture))) {}
+    const PageBitmap& get() const noexcept {
+        static const PageBitmap none;
+        return picture_ ? *picture_ : none;
+    }
+    operator const PageBitmap&() const noexcept { return get(); }
+    const PageBitmap* operator->() const noexcept { return &get(); }
+    bool empty() const noexcept { return get().empty(); }
+    bool shares_with(const SharedBitmap& other) const noexcept { return picture_ == other.picture_; }
+
+private:
+    std::shared_ptr<const PageBitmap> picture_;
 };
 
 // Points on the page as displayed: origin at the bottom-left of the visible page after the page's own
@@ -97,7 +116,7 @@ struct MarkupItem {
     std::string text;
     std::string author;
     std::string group; // CountPin: name of the count it belongs to
-    PageBitmap stamp_bitmap; // High-DPI BGRA snapshot for StampPaste
+    SharedBitmap stamp_bitmap; // High-DPI BGRA snapshot for StampPaste
 };
 
 // Safe to use from several threads: calls into PDFium, which is not thread-safe, run one at a time.
@@ -129,9 +148,12 @@ public:
 
     // With import_markups, markups saved by HazardBytes become saved_markups() and are no longer drawn
     // by render_page(). Annotations from other programs are always left in place and drawn.
+    // If it fails, the document that was open stays open.
     bool open(const std::filesystem::path& path, std::string* error_out = nullptr, bool import_markups = true);
     void close();
     bool has_changed_on_disk() const;
+    // Work goes on in the copy that save_copy() just wrote there.
+    void continue_in(const std::filesystem::path& saved_copy);
 
     bool is_open() const noexcept { return doc_ != nullptr; }
     const std::filesystem::path& path() const noexcept { return path_; }

@@ -2,6 +2,7 @@
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
 #include "hb/ui/platform.hpp"
+#include "hb/ui/dialogs.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
 #include "hb/ui/window.hpp"
@@ -632,7 +633,7 @@ int main(int argc, char** argv) {
         if (ImGui::Button("Export HTML") && !active_path.empty()) {
             static constexpr SDL_DialogFileFilter kHtml[] = {{"HTML Document", "html"}, {"All files", "*"}};
             const std::string def = active_path.stem().string() + ".html";
-            SDL_ShowSaveFileDialog(on_html_save_picked, &html_pick, window, kHtml, 2, def.c_str());
+            hb::ui::show_save_dialog(on_html_save_picked, &html_pick, window, kHtml, 2, def.c_str());
         }
         hb::ui::same_line_wrap(98.0f, 6.0f);
         if (ImGui::Button("Open Folder")) hb::ui::open_path(data_dir);

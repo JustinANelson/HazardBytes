@@ -1,13 +1,18 @@
 cmake_minimum_required(VERSION 3.22)
 project(HazardBytes VERSION 0.1.0 LANGUAGES C CXX)
 
-set(HB_VERSION_STRING "0.1.0-alpha.8")
+set(HB_VERSION_STRING "0.1.0-alpha.9")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(HB_PORTABLE_STATIC "Link runtime libraries statically for zero-dependency portable Windows executables" ON)
+
+# Keeps the folder this was built in out of the executables.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
+endif()
 
 if(MINGW AND HB_PORTABLE_STATIC)
     add_link_options(-static -static-libgcc -static-libstdc++)

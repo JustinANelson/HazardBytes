@@ -96,7 +96,7 @@ int main() {
     CHECK(hb::disk::is_protected_system_path("C:\\Users"));
     CHECK(hb::disk::is_protected_system_path("C:\\pagefile.sys"));
     CHECK(hb::disk::is_protected_system_path("C:\\$Recycle.Bin"));
-    CHECK(!hb::disk::is_protected_system_path("C:\\Users\\jnels\\Downloads\\old.zip"));
+    CHECK(!hb::disk::is_protected_system_path("C:\\Users\\someone\\Downloads\\old.zip"));
     CHECK(!hb::disk::is_protected_system_path("D:\\Projects\\temp.bin"));
 
     // 5. NTFS data-run decoder (positive + negative LCN offsets + sparse run)

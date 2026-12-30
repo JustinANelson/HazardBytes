@@ -47,6 +47,7 @@ add_library(hb_ui STATIC
     src/platform.cpp
     src/screenshot.cpp
     src/window.cpp
+    src/dialogs.cpp
 )
 
 target_include_directories(hb_ui PUBLIC
@@ -61,5 +62,5 @@ target_link_libraries(hb_ui PUBLIC
 )
 
 if(WIN32)
-    target_link_libraries(hb_ui PUBLIC shell32 advapi32)
+    target_link_libraries(hb_ui PUBLIC shell32 advapi32 comdlg32)
 endif()

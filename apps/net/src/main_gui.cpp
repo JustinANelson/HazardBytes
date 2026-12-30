@@ -1,6 +1,7 @@
 #include "hb/net/net.hpp"
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
+#include "hb/ui/dialogs.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
 #include "hb/ui/window.hpp"
@@ -748,7 +749,7 @@ int main(int argc, char** argv) {
                 if (ImGui::Button("Export CSV...")) {
                     save_pick.kind = 1;
                     static const SDL_DialogFileFilter filters[] = {{"CSV files", "csv"}};
-                    SDL_ShowSaveFileDialog(on_save_picked, &save_pick, window, filters, 1, "lan_scan.csv");
+                    hb::ui::show_save_dialog(on_save_picked, &save_pick, window, filters, 1, "lan_scan.csv");
                 }
 
                 // Adapter info strip / progress bar
@@ -1121,7 +1122,7 @@ int main(int argc, char** argv) {
                 if (ImGui::Button("Export CSV...")) {
                     save_pick.kind = 2;
                     static const SDL_DialogFileFilter filters[] = {{"CSV files", "csv"}};
-                    SDL_ShowSaveFileDialog(on_save_picked, &save_pick, window, filters, 1, "connections.csv");
+                    hb::ui::show_save_dialog(on_save_picked, &save_pick, window, filters, 1, "connections.csv");
                 }
 
                 ImGui::Spacing();

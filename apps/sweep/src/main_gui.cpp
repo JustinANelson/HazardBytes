@@ -7,6 +7,7 @@
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
 #include "hb/ui/platform.hpp"
+#include "hb/ui/dialogs.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
 #include "hb/ui/window.hpp"
@@ -1030,13 +1031,13 @@ int main(int argc, char** argv) {
             if (ImGui::Button("Export CSV")) {
                 app.pending_export_tab = app.active_tab;
                 static constexpr SDL_DialogFileFilter kCsvFilters[] = {{"CSV files", "csv"}, {"All files", "*"}};
-                SDL_ShowSaveFileDialog(on_path_picked, &app.save_csv_pick, window,
+                hb::ui::show_save_dialog(on_path_picked, &app.save_csv_pick, window,
                                        kCsvFilters, 2, "hazardbytes_sweep_export.csv");
             }
             hb::ui::same_line_wrap(84.0f, 6.0f);
             if (ImGui::Button("Save Snap")) {
                 static constexpr SDL_DialogFileFilter kSnapFilters[] = {{"Snapshot TSV", "hbsnap"}, {"All files", "*"}};
-                SDL_ShowSaveFileDialog(on_path_picked, &app.save_snap_pick, window,
+                hb::ui::show_save_dialog(on_path_picked, &app.save_snap_pick, window,
                                        kSnapFilters, 2, "drive_snapshot.hbsnap");
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save folder sizes now to compare later ('What Ate My Disk?')");
@@ -1794,7 +1795,7 @@ int main(int argc, char** argv) {
                 hb::ui::same_line_wrap(100.0f, 8.0f);
                 if (hb::ui::compact_button("Save Baseline")) {
                     static constexpr SDL_DialogFileFilter kSnap[] = {{"Startup Baseline", "hbstart"}, {"All files", "*"}};
-                    SDL_ShowSaveFileDialog(on_path_picked, &app.save_startup_base_pick, window, kSnap, 2, "startup_baseline.hbstart");
+                    hb::ui::show_save_dialog(on_path_picked, &app.save_startup_base_pick, window, kSnap, 2, "startup_baseline.hbstart");
                 }
                 hb::ui::same_line_wrap(92.0f, 4.0f);
                 if (hb::ui::compact_button("Diff Baseline")) {
@@ -1804,7 +1805,7 @@ int main(int argc, char** argv) {
                 hb::ui::same_line_wrap(80.0f, 4.0f);
                 if (hb::ui::compact_button("Export CSV")) {
                     static constexpr SDL_DialogFileFilter kCsv[] = {{"CSV files", "csv"}, {"All files", "*"}};
-                    SDL_ShowSaveFileDialog(on_path_picked, &app.save_startup_csv_pick, window, kCsv, 2, "startup_entries.csv");
+                    hb::ui::show_save_dialog(on_path_picked, &app.save_startup_csv_pick, window, kCsv, 2, "startup_entries.csv");
                 }
 
                 std::size_t en_cnt = 0, uns_cnt = 0, miss_cnt = 0;

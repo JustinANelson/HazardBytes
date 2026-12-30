@@ -2,6 +2,7 @@
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
 #include "hb/ui/platform.hpp"
+#include "hb/ui/dialogs.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
 #include "hb/ui/window.hpp"
@@ -428,7 +429,7 @@ int main(int argc, char** argv) {
         ImGui::BeginDisabled(queue.empty());
         if (ImGui::Button("Export PDF...")) {
             static constexpr SDL_DialogFileFilter kPdf[] = {{"PDF document", "pdf"}, {"All files", "*"}};
-            SDL_ShowSaveFileDialog(on_picked, &pdf_pick, window, kPdf, 2, "field_photos.pdf");
+            hb::ui::show_save_dialog(on_picked, &pdf_pick, window, kPdf, 2, "field_photos.pdf");
         }
         ImGui::EndDisabled();
         ImGui::EndDisabled();

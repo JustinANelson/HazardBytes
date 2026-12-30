@@ -13,6 +13,7 @@ add_library(hb_pdf_core STATIC
     core/src/annotations.cpp
     core/src/links.cpp
     core/src/render_queue.cpp
+    core/src/recovery.cpp
 )
 
 target_include_directories(hb_pdf_core PUBLIC
