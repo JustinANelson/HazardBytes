@@ -1055,7 +1055,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
             if (!app.elevated) {
                 hb::ui::same_line_wrap(100.0f, 8.0f);
-                if (ImGui::SmallButton("Admin (MFT)")) {
+                if (hb::ui::compact_button("Admin (MFT)")) {
                     std::string relaunch_args;
                     if (app.portable) relaunch_args += "--portable ";
                     if (!app.target_path.empty()) relaunch_args += "\"" + app.target_path + "\"";
@@ -1096,7 +1096,7 @@ int main(int argc, char** argv) {
                         ImGui::SameLine(0.0f, 3.0f);
                     }
                     ImGui::PushID(static_cast<int>(id));
-                    if (ImGui::SmallButton(label.c_str())) app.drill_to(id);
+                    if (hb::ui::compact_button(label.c_str())) app.drill_to(id);
                     ImGui::PopID();
                 }
             } else if (!app.target_path.empty()) {
@@ -1534,19 +1534,19 @@ int main(int argc, char** argv) {
                         }
                     };
                     hb::ui::same_line_wrap(96.0f, 6.0f);
-                    if (ImGui::SmallButton("Keep Newest")) auto_select_keep(0);
+                    if (hb::ui::compact_button("Keep Newest")) auto_select_keep(0);
                     hb::ui::same_line_wrap(92.0f, 4.0f);
-                    if (ImGui::SmallButton("Keep Oldest")) auto_select_keep(1);
+                    if (hb::ui::compact_button("Keep Oldest")) auto_select_keep(1);
                     hb::ui::same_line_wrap(100.0f, 4.0f);
-                    if (ImGui::SmallButton("Keep Shortest")) auto_select_keep(2);
+                    if (hb::ui::compact_button("Keep Shortest")) auto_select_keep(2);
                     hb::ui::same_line_wrap(92.0f, 4.0f);
-                    if (ImGui::SmallButton("Exclusions...")) app.open_exclusions_modal = true;
+                    if (hb::ui::compact_button("Exclusions...")) app.open_exclusions_modal = true;
                     if (!app.dup_selected_ids.empty()) {
                         hb::ui::same_line_wrap(138.0f, 6.0f);
                         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.24f, 0.26f, 1.0f));
                         char rlbl[64];
                         std::snprintf(rlbl, sizeof(rlbl), "Recycle Selected (%zu)", app.dup_selected_ids.size());
-                        if (ImGui::SmallButton(rlbl)) app.open_dup_batch_recycle = true;
+                        if (hb::ui::compact_button(rlbl)) app.open_dup_batch_recycle = true;
                         ImGui::PopStyleColor();
                     }
                 }
@@ -1597,16 +1597,16 @@ int main(int argc, char** argv) {
                                 }
                                 ImGui::EndDisabled();
                                 ImGui::SameLine(0.0f, 4.0f);
-                                if (ImGui::SmallButton("Reveal")) {
+                                if (hb::ui::compact_button("Reveal")) {
                                     hb::ui::reveal_in_file_manager(fs_path_from_utf8(full));
                                 }
                                 ImGui::SameLine();
-                                if (ImGui::SmallButton("Triage")) {
+                                if (hb::ui::compact_button("Triage")) {
                                     app.request_triage(id);
                                 }
                                 ImGui::SameLine();
                                 ImGui::BeginDisabled(prot);
-                                if (ImGui::SmallButton("Recycle")) {
+                                if (hb::ui::compact_button("Recycle")) {
                                     app.request_delete(id);
                                 }
                                 ImGui::EndDisabled();
@@ -1743,7 +1743,7 @@ int main(int argc, char** argv) {
                     for (int ai = 0; ai < static_cast<int>(app.artifact_hits.size()); ++ai) {
                         const auto& h = app.artifact_hits[ai];
                         ImGui::PushID(8000 + ai);
-                        if (ImGui::SmallButton("Recycle")) recycle_idx = ai;
+                        if (hb::ui::compact_button("Recycle")) recycle_idx = ai;
                         ImGui::SameLine();
                         ImGui::TextDisabled("[%s · %s]", h.kind.c_str(), hb::format_bytes(h.bytes).c_str());
                         ImGui::SameLine();
@@ -1790,17 +1790,17 @@ int main(int argc, char** argv) {
                     app.startup.start_scan(app.startup.include_ms_tasks);
                 }
                 hb::ui::same_line_wrap(100.0f, 8.0f);
-                if (ImGui::SmallButton("Save Baseline")) {
+                if (hb::ui::compact_button("Save Baseline")) {
                     static constexpr SDL_DialogFileFilter kSnap[] = {{"Startup Baseline", "hbstart"}, {"All files", "*"}};
                     SDL_ShowSaveFileDialog(on_path_picked, &app.save_startup_base_pick, window, kSnap, 2, "startup_baseline.hbstart");
                 }
                 hb::ui::same_line_wrap(92.0f, 4.0f);
-                if (ImGui::SmallButton("Diff Baseline")) {
+                if (hb::ui::compact_button("Diff Baseline")) {
                     static constexpr SDL_DialogFileFilter kSnap[] = {{"Startup Baseline", "hbstart"}, {"All files", "*"}};
                     SDL_ShowOpenFileDialog(on_path_picked, &app.diff_startup_base_pick, window, kSnap, 2, nullptr, false);
                 }
                 hb::ui::same_line_wrap(80.0f, 4.0f);
-                if (ImGui::SmallButton("Export CSV")) {
+                if (hb::ui::compact_button("Export CSV")) {
                     static constexpr SDL_DialogFileFilter kCsv[] = {{"CSV files", "csv"}, {"All files", "*"}};
                     SDL_ShowSaveFileDialog(on_path_picked, &app.save_startup_csv_pick, window, kCsv, 2, "startup_entries.csv");
                 }

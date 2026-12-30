@@ -29,7 +29,6 @@ inline constexpr ImVec4 kAccentConvert = kHazardAmber;
 inline constexpr ImVec4 kAccentCapture = kHazardAmber;
 inline constexpr ImVec4 kAccentView    = kHazardAmber;
 inline constexpr ImVec4 kAccentPad     = kHazardAmber;
-inline constexpr ImVec4 kAccentDrop    = kHazardAmber;
 inline constexpr ImVec4 kAccentNet     = kHazardAmber;
 inline constexpr ImVec4 kAccentDeck    = kHazardAmber;
 inline constexpr ImVec4 kAccentLog     = kHazardAmber;
@@ -69,6 +68,10 @@ void draw_card_accent_bar(ImVec2 rect_min, ImVec2 rect_max, ImVec4 accent, float
 // Places the next item on the same line if it fits within the current content region,
 // otherwise wraps cleanly onto the next line to prevent right-edge clipping.
 void same_line_wrap(float next_item_w, float spacing = 6.0f);
+
+// Compact button for dense toolbars and table rows. Use instead of ImGui::SmallButton, whose
+// zero vertical padding clips descenders against the frame.
+bool compact_button(const char* label);
 
 // Opens/renders a lightweight global keyboard shortcut sheet modal (triggered via F1).
 void draw_shortcuts_modal(bool& open_flag,

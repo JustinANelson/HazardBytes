@@ -833,7 +833,7 @@ int main(int argc, char** argv) {
                     ImGui::SameLine();
                     ImGui::TextUnformatted(app.custom_repo_dir.string().c_str());
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("Clear")) app.custom_repo_dir.clear();
+                    if (hb::ui::compact_button("Clear")) app.custom_repo_dir.clear();
                 }
                 hb::ui::same_line_wrap(145.0f, 8.0f);
                 if (ImGui::Button("Export USB Kit...")) {
@@ -851,20 +851,21 @@ int main(int argc, char** argv) {
                 ImGui::EndDisabled();
                 if (!app.latest_tag.empty()) {
                     hb::ui::same_line_wrap(130.0f, 8.0f);
-                    const bool is_new = (app.latest_tag != (std::string("v") + hb::kVersion));
+                    const bool is_new = hb::toolbox::is_newer_version(app.latest_tag, hb::kVersion);
                     hb::ui::draw_badge(is_new ? ("NEW: " + app.latest_tag).c_str() : "UP TO DATE",
                                        is_new ? hb::ui::kHazardAmber : hb::ui::ok_fg(app.dark_theme),
                                        app.dark_theme);
                     if (is_new && !job_busy) {
                         hb::ui::same_line_wrap(110.0f, 6.0f);
-                        if (ImGui::SmallButton("Update All")) {
-                            app.job.start_update_all(app.catalog, app.portable);
+                        if (hb::ui::compact_button("Update All")) {
+                            app.job.start_update_all(
+                                hb::toolbox::catalog_for_release(app.catalog, app.latest_tag), app.portable);
                         }
                         hb::ui::same_line_wrap(115.0f, 6.0f);
-                        if (ImGui::SmallButton("Update Toolbox")) {
+                        if (hb::ui::compact_button("Update Toolbox")) {
                             app.job.start_self_update(
                                 self_exe,
-                                "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_toolbox.exe");
+                                hb::toolbox::release_asset_url(app.latest_tag, "hb_toolbox.exe"));
                         }
                     }
                 }
@@ -896,7 +897,7 @@ int main(int argc, char** argv) {
                         ImGui::ProgressBar(file_frac, ImVec2(320.0f, 14.0f));
                     }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton("Cancel")) app.job.cancel_flag.store(true);
+                    if (hb::ui::compact_button("Cancel")) app.job.cancel_flag.store(true);
                 }
 
                 ImGui::Spacing();
@@ -1028,7 +1029,7 @@ int main(int argc, char** argv) {
                         ImGui::PopID();
                     }
 
-                    // Slot #12: Custom Portable Tool Slots (user-added standalone .exes)
+                    // Final slot: Custom Portable Tool Slots (user-added standalone .exes)
                     {
                         if (app.catalog.size() % 3 == 0) ImGui::TableNextRow();
                         ImGui::TableSetColumnIndex(static_cast<int>(app.catalog.size() % 3));
@@ -1049,7 +1050,7 @@ int main(int argc, char** argv) {
                         ImGui::Spacing();
                         if (app.custom_tools.empty()) {
                             ImGui::PushStyleColor(ImGuiCol_Text, hb::ui::muted_fg(app.dark_theme));
-                            ImGui::TextWrapped("Pin portable tools (7-Zip, Everything, WinSCP...) or browse 14 curated companion apps.");
+                            ImGui::TextWrapped("Pin portable tools (7-Zip, Everything, WinSCP...) or browse 15 curated companion apps.");
                             ImGui::PopStyleColor();
                         } else {
                             int remove_idx = -1;
@@ -1057,14 +1058,14 @@ int main(int argc, char** argv) {
                             for (int ci = 0; ci < static_cast<int>(app.custom_tools.size()); ++ci) {
                                 const auto& ct = app.custom_tools[ci];
                                 ImGui::PushID(9000 + ci);
-                                if (ImGui::SmallButton("Launch")) {
+                                if (hb::ui::compact_button("Launch")) {
                                     std::string err;
                                     if (!hb::toolbox::launch_process(ct.path, "", false, &err)) {
                                         app.show_toast("Launch failed: " + err);
                                     }
                                 }
                                 ImGui::SameLine(0.0f, 4.0f);
-                                if (ImGui::SmallButton("x")) remove_idx = ci;
+                                if (hb::ui::compact_button("x")) remove_idx = ci;
                                 ImGui::SameLine(0.0f, 6.0f);
                                 ImGui::TextUnformatted(ct.name.c_str());
                                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", ct.path.string().c_str());
@@ -1225,12 +1226,12 @@ int main(int argc, char** argv) {
                                         app.quick_triage.sig.signer.c_str());
                             ImGui::TextWrapped("SHA-256: %s", app.quick_triage.sha256.c_str());
                             if (!app.quick_triage.sha256.empty()) {
-                                if (ImGui::SmallButton("Copy SHA-256")) {
+                                if (hb::ui::compact_button("Copy SHA-256")) {
                                     ImGui::SetClipboardText(app.quick_triage.sha256.c_str());
                                     app.show_toast("Copied SHA-256.");
                                 }
                                 ImGui::SameLine();
-                                if (ImGui::SmallButton("VirusTotal Lookup")) {
+                                if (hb::ui::compact_button("VirusTotal Lookup")) {
                                     SDL_OpenURL(("https://www.virustotal.com/gui/file/" + app.quick_triage.sha256).c_str());
                                 }
                             }
@@ -1261,7 +1262,7 @@ int main(int argc, char** argv) {
                         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(hb::ui::kHazardAmber.x, hb::ui::kHazardAmber.y,
                                                                       hb::ui::kHazardAmber.z, app.dark_theme ? 0.30f : 0.24f));
                     }
-                    if (ImGui::SmallButton(kRecCats[ci])) app.rec_category_idx = ci;
+                    if (hb::ui::compact_button(kRecCats[ci])) app.rec_category_idx = ci;
                     if (active) ImGui::PopStyleColor();
                     ImGui::SameLine(0.0f, 6.0f);
                 }
@@ -1330,16 +1331,16 @@ int main(int argc, char** argv) {
 
                         ImGui::TableSetColumnIndex(4);
                         if (found) {
-                            if (ImGui::SmallButton("Launch")) {
+                            if (hb::ui::compact_button("Launch")) {
                                 std::string err;
                                 if (!hb::toolbox::launch_process(det, "", false, &err)) {
                                     app.show_toast("Launch failed: " + err);
                                 }
                             }
                             ImGui::SameLine(0.0f, 4.0f);
-                            if (ImGui::SmallButton("Reveal")) hb::ui::reveal_in_file_manager(det);
+                            if (hb::ui::compact_button("Reveal")) hb::ui::reveal_in_file_manager(det);
                             ImGui::SameLine(0.0f, 4.0f);
-                            if (ImGui::SmallButton("Pin")) {
+                            if (hb::ui::compact_button("Pin")) {
                                 bool dup = false;
                                 for (const auto& ct : app.custom_tools) {
                                     if (ct.path == det) { dup = true; break; }
@@ -1351,23 +1352,23 @@ int main(int argc, char** argv) {
                             }
                             if (linked) {
                                 ImGui::SameLine(0.0f, 4.0f);
-                                if (ImGui::SmallButton("Unlink")) {
+                                if (hb::ui::compact_button("Unlink")) {
                                     app.rec_links.erase(rec.id);
                                     app.rec_dirty = true;
                                 }
                             }
                         } else {
-                            if (ImGui::SmallButton("Locate .exe...")) {
+                            if (hb::ui::compact_button("Locate .exe...")) {
                                 app.rec_pick_target_id = rec.id;
                                 SDL_ShowOpenFileDialog(on_path_picked, &app.rec_locate_pick, window, nullptr, 0, nullptr, false);
                             }
                             ImGui::SameLine(0.0f, 4.0f);
-                            if (ImGui::SmallButton("Website")) {
+                            if (hb::ui::compact_button("Website")) {
                                 SDL_OpenURL(rec.homepage_url.c_str());
                             }
                             if (!rec.winget_id.empty()) {
                                 ImGui::SameLine(0.0f, 4.0f);
-                                if (ImGui::SmallButton("WinGet")) {
+                                if (hb::ui::compact_button("WinGet")) {
                                     const std::string cmd_args = "/k winget install --id " + rec.winget_id + " -e";
                                     std::string err;
                                     if (!hb::toolbox::launch_process(std::filesystem::path("C:\\Windows\\System32\\cmd.exe"),
@@ -1425,7 +1426,7 @@ int main(int argc, char** argv) {
         if (ImGui::BeginPopupModal("QuickLaunchPalette", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
             ImGui::SetNextItemWidth(380.0f);
-            const bool enter = ImGui::InputTextWithHint("##pal", "Type app name (sweep, pdf, convert, capture, view, pad, drop)...",
+            const bool enter = ImGui::InputTextWithHint("##pal", "Type app name (sweep, pdf, convert, capture, view, pad, net...)...",
                                                         app.palette_buf, sizeof(app.palette_buf),
                                                         ImGuiInputTextFlags_EnterReturnsTrue);
             ImGui::Separator();

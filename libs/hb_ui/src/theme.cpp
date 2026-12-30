@@ -412,6 +412,13 @@ bool draw_brand_header(const char* app_name,
     return toggled;
 }
 
+bool compact_button(const char* label) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 3.0f));
+    const bool pressed = ImGui::Button(label);
+    ImGui::PopStyleVar();
+    return pressed;
+}
+
 void same_line_wrap(float next_item_w, float spacing) {
     const float last_x = ImGui::GetItemRectMax().x;
     const float max_x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;

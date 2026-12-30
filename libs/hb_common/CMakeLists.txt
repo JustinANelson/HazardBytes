@@ -3,14 +3,14 @@ include(FetchContent)
 FetchContent_Declare(
     stb
     GIT_REPOSITORY https://github.com/nothings/stb.git
-    GIT_TAG master
-    GIT_SHALLOW TRUE
+    GIT_TAG 21866938dc8288aec83f31bb02e655a0d3847cd7
 )
 FetchContent_MakeAvailable(stb)
 
 add_library(hb_common STATIC
     src/portable.cpp
     src/hash.cpp
+    src/fs_links.cpp
     src/image_io.cpp
     src/prefs.cpp
 )

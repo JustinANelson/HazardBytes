@@ -500,7 +500,7 @@ int main(int argc, char** argv) {
                         ImGui::PushID(static_cast<int>(line_idx));
 
                         ImGui::TableSetColumnIndex(0);
-                        if (ImGui::SmallButton(is_pinned ? "*" : ".")) {
+                        if (hb::ui::compact_button(is_pinned ? "*" : ".")) {
                             if (is_pinned) app.bookmarks.erase(line_idx);
                             else app.bookmarks.insert(line_idx);
                         }
@@ -541,19 +541,19 @@ int main(int argc, char** argv) {
                         app.selected_is_json ? "  [JSON Detected]" : "");
             if (f.bold) ImGui::PopFont();
             ImGui::SameLine(0.0f, 12.0f);
-            if (ImGui::SmallButton("Copy Raw")) {
+            if (hb::ui::compact_button("Copy Raw")) {
                 ImGui::SetClipboardText(app.selected_raw.c_str());
                 app.show_toast("Copied raw line.");
             }
             if (app.selected_is_json) {
                 ImGui::SameLine(0.0f, 6.0f);
-                if (ImGui::SmallButton("Copy JSON")) {
+                if (hb::ui::compact_button("Copy JSON")) {
                     ImGui::SetClipboardText(app.selected_json.c_str());
                     app.show_toast("Copied pretty JSON.");
                 }
             }
             ImGui::SameLine(0.0f, 6.0f);
-            if (ImGui::SmallButton("Close")) app.has_selection = false;
+            if (hb::ui::compact_button("Close")) app.has_selection = false;
             ImGui::Separator();
 
             if (f.mono) ImGui::PushFont(f.mono);

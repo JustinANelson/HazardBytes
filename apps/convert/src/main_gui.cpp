@@ -647,7 +647,7 @@ int main(int argc, char** argv) {
             ImGui::SameLine();
             ImGui::BeginChild("ConvPreview", ImVec2(0, pane_h), true);
             if (preview_orig_tex != nullptr && preview_tex != nullptr) {
-                if (ImGui::SmallButton(preview_show_after ? "Show Original" : "Show Estimate")) {
+                if (hb::ui::compact_button(preview_show_after ? "Show Original" : "Show Estimate")) {
                     preview_show_after = !preview_show_after;
                 }
                 ImGui::SameLine();

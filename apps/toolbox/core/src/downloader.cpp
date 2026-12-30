@@ -1,5 +1,6 @@
 #include "hb/toolbox/downloader.hpp"
 #include "hb/hash.hpp"
+#include "hb/version.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -108,6 +109,10 @@ std::wstring utf8_to_wide(std::string_view str) {
     return out;
 }
 
+std::wstring user_agent() {
+    return L"HazardBytesToolbox/" + utf8_to_wide(hb::kVersion);
+}
+
 bool download_winhttp(const std::string& url,
                       const std::filesystem::path& part,
                       std::atomic<bool>* cancel_flag,
@@ -132,7 +137,7 @@ bool download_winhttp(const std::string& url,
     }
 
     const std::wstring target = std::wstring(path) + std::wstring(extra);
-    HINTERNET hSession = WinHttpOpen(L"HazardBytesToolbox/0.1.0-alpha.1",
+    HINTERNET hSession = WinHttpOpen(user_agent().c_str(),
                                      WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                      WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);
@@ -392,57 +397,74 @@ std::unordered_map<std::string, std::string> fetch_sha256sums(const std::string&
     return parse_sha256sums(content);
 }
 
-std::string fetch_latest_release_tag(const std::string& repo_slug) {
-#ifdef _WIN32
-    const std::string path = "/" + repo_slug + "/releases/latest";
-    const std::wstring wpath = utf8_to_wide(path);
-    HINTERNET hSession = WinHttpOpen(L"HazardBytesToolbox/0.1.0-alpha.4",
-                                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                     WINHTTP_NO_PROXY_NAME,
-                                     WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return {};
-    HINTERNET hConnect = WinHttpConnect(hSession, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hConnect) {
-        WinHttpCloseHandle(hSession);
-        return {};
+std::string parse_newest_release_tag(std::string_view atom_feed) {
+    // The feed lists releases newest first, pre-releases included.
+    constexpr std::string_view marker = "/releases/tag/";
+    const std::size_t pos = atom_feed.find(marker);
+    if (pos == std::string_view::npos) return {};
+    const std::string_view rest = atom_feed.substr(pos + marker.size());
+    std::size_t len = 0;
+    while (len < rest.size() && (std::isalnum(static_cast<unsigned char>(rest[len])) ||
+                                 rest[len] == '.' || rest[len] == '-' || rest[len] == '_')) {
+        ++len;
     }
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"HEAD", wpath.c_str(),
-                                            nullptr, WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    std::string tag;
-    if (hRequest) {
-        DWORD no_redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &no_redir, sizeof(no_redir));
-        if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-            WinHttpReceiveResponse(hRequest, nullptr)) {
-            wchar_t loc[1024]{};
-            DWORD loc_sz = sizeof(loc);
-            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, loc, &loc_sz, WINHTTP_NO_HEADER_INDEX)) {
-                const int needed = WideCharToMultiByte(CP_UTF8, 0, loc, -1, nullptr, 0, nullptr, nullptr);
-                if (needed > 1) {
-                    std::string url(static_cast<std::size_t>(needed), '\0');
-                    WideCharToMultiByte(CP_UTF8, 0, loc, -1, url.data(), needed, nullptr, nullptr);
-                    if (!url.empty() && url.back() == '\0') url.pop_back();
-                    const std::string marker = "/releases/tag/";
-                    const std::size_t pos = url.find(marker);
-                    if (pos != std::string::npos) {
-                        tag = url.substr(pos + marker.size());
-                        const std::size_t end = tag.find_first_of("?#/\r\n");
-                        if (end != std::string::npos) tag.resize(end);
-                    }
-                }
+    return std::string(rest.substr(0, len));
+}
+
+bool is_newer_version(std::string_view candidate, std::string_view current) {
+    struct Version {
+        std::vector<unsigned long> core;
+        std::vector<std::string> pre;
+    };
+    auto numeric = [](const std::string& s) {
+        return !s.empty() && s.size() < 10 &&
+               std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+    };
+    auto parse = [&](std::string_view v, Version& out) {
+        if (!v.empty() && (v[0] == 'v' || v[0] == 'V')) v.remove_prefix(1);
+        const std::size_t dash = v.find('-');
+        auto split = [](std::string_view part) {
+            std::vector<std::string> bits;
+            while (true) {
+                const std::size_t dot = part.find('.');
+                bits.emplace_back(part.substr(0, dot));
+                if (dot == std::string_view::npos) return bits;
+                part.remove_prefix(dot + 1);
             }
+        };
+        for (const auto& bit : split(v.substr(0, dash))) {
+            if (!numeric(bit)) return false;
+            out.core.push_back(std::stoul(bit));
         }
-        WinHttpCloseHandle(hRequest);
+        out.core.resize(std::max<std::size_t>(out.core.size(), 3));
+        if (dash != std::string_view::npos) out.pre = split(v.substr(dash + 1));
+        return true;
+    };
+    Version a, b;
+    if (!parse(candidate, a) || !parse(current, b)) return false;
+    if (a.core != b.core) return a.core > b.core;
+    if (a.pre.empty() || b.pre.empty()) return a.pre.empty() && !b.pre.empty(); // 1.0.0 > 1.0.0-alpha
+    for (std::size_t i = 0; i < std::min(a.pre.size(), b.pre.size()); ++i) {
+        if (a.pre[i] == b.pre[i]) continue;
+        const bool an = numeric(a.pre[i]), bn = numeric(b.pre[i]);
+        if (an && bn) return std::stoul(a.pre[i]) > std::stoul(b.pre[i]);
+        if (an != bn) return bn;
+        return a.pre[i] > b.pre[i];
     }
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-    return tag;
-#else
-    (void)repo_slug;
-    return {};
-#endif
+    return a.pre.size() > b.pre.size();
+}
+
+std::string fetch_latest_release_tag(const std::string& repo_slug) {
+    std::error_code ec;
+    const auto tmp = std::filesystem::temp_directory_path(ec) / "hb_releases_cache.atom";
+    if (ec) return {};
+    const auto dl = download_file_verified("https://github.com/" + repo_slug + "/releases.atom", tmp);
+    if (!dl.ok) return {};
+    std::ifstream in(tmp, std::ios::binary);
+    const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::filesystem::remove(tmp, ec);
+    return parse_newest_release_tag(content);
 }
 
 } // namespace hb::toolbox

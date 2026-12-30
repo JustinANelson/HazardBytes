@@ -1,5 +1,6 @@
 #include "hb/disk/cleanup.hpp"
 #include "hb/disk/analysis.hpp"
+#include "hb/fs_links.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -68,7 +69,7 @@ void measure_dir(const std::filesystem::path& root,
         }
         std::error_code st_ec;
         const auto st = it->symlink_status(st_ec);
-        if (st_ec || std::filesystem::is_symlink(st)) {
+        if (st_ec || hb::is_link(it->path())) {
             it.disable_recursion_pending();
             continue;
         }
@@ -114,7 +115,7 @@ void clean_dir(const std::filesystem::path& root,
         }
         std::error_code st_ec;
         const auto st = it->symlink_status(st_ec);
-        if (st_ec || std::filesystem::is_symlink(st)) {
+        if (st_ec || hb::is_link(it->path())) {
             it.disable_recursion_pending();
             continue;
         }
@@ -355,10 +356,15 @@ std::vector<CleanupFilePreview> preview_cleanup_target(const CleanupTarget& targ
     for (const auto& root : target.paths) {
         std::error_code ec;
         if (!std::filesystem::is_directory(root, ec) || ec) continue;
-        for (auto it = std::filesystem::recursive_directory_iterator(
-                 root, std::filesystem::directory_options::skip_permission_denied, ec);
-             it != std::filesystem::recursive_directory_iterator(); ++it) {
-            if (ec) { ec.clear(); continue; }
+        std::error_code walk_ec;
+        std::filesystem::recursive_directory_iterator it(
+            root, std::filesystem::directory_options::skip_permission_denied, walk_ec);
+        const std::filesystem::recursive_directory_iterator end;
+        for (; !walk_ec && it != end; it.increment(walk_ec)) {
+            if (hb::is_link(it->path())) {
+                it.disable_recursion_pending();
+                continue;
+            }
             if (!it->is_regular_file(ec) || ec) { ec.clear(); continue; }
             if (!target.filename_prefix.empty()) {
                 const std::string fn = it->path().filename().string();
@@ -406,7 +412,7 @@ std::vector<ArtifactHit> find_empty_and_dev_artifacts(const std::filesystem::pat
         if (out.size() >= max_hits) break;
         std::error_code st_ec;
         const auto st = it->symlink_status(st_ec);
-        if (st_ec || std::filesystem::is_symlink(st)) {
+        if (st_ec || hb::is_link(it->path())) {
             it.disable_recursion_pending();
             continue;
         }

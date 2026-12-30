@@ -373,7 +373,7 @@ int main(int argc, char** argv) {
                 ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
             }
-            if (ImGui::SmallButton(lbl)) tool = t;
+            if (hb::ui::compact_button(lbl)) tool = t;
             if (act) ImGui::PopStyleColor(2);
             ImGui::SameLine(0.0f, 4.0f);
         };
@@ -408,7 +408,7 @@ int main(int argc, char** argv) {
         ImGui::SliderFloat("##sw", &stroke_w, 1.5f, 10.0f, "%.1f");
         ImGui::SameLine(0.0f, 6.0f);
         ImGui::BeginDisabled(undo_stack.empty());
-        if (ImGui::SmallButton("Undo")) {
+        if (hb::ui::compact_button("Undo")) {
             redo_stack.push_back(annots);
             annots = std::move(undo_stack.back());
             undo_stack.pop_back();
@@ -417,7 +417,7 @@ int main(int argc, char** argv) {
         ImGui::EndDisabled();
         ImGui::SameLine(0.0f, 3.0f);
         ImGui::BeginDisabled(redo_stack.empty());
-        if (ImGui::SmallButton("Redo")) {
+        if (hb::ui::compact_button("Redo")) {
             undo_stack.push_back(annots);
             annots = std::move(redo_stack.back());
             redo_stack.pop_back();
@@ -425,7 +425,7 @@ int main(int argc, char** argv) {
         }
         ImGui::EndDisabled();
         ImGui::SameLine(0.0f, 3.0f);
-        if (ImGui::SmallButton("Clear")) {
+        if (hb::ui::compact_button("Clear")) {
             if (!annots.empty()) { push_undo(); annots.clear(); next_step = 1; tex_dirty = true; }
         }
         if (tool == CapTool::Text) {

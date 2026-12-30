@@ -3,6 +3,7 @@ include(FetchContent)
 FetchContent_Declare(
     pdfium
     URL https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8230/pdfium-win-x64.tgz
+    URL_HASH SHA256=87e9e231c61305fb571cd18e2fa19f9d95a2f3604bd2214a82153da9bfaebdfa
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(pdfium)

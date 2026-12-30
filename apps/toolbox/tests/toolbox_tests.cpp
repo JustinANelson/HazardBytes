@@ -1,6 +1,7 @@
 #include "hb/hash.hpp"
 #include "hb/toolbox/catalog.hpp"
 #include "hb/toolbox/downloader.hpp"
+#include "hb/version.hpp"
 
 #include <cstring>
 #include <filesystem>
@@ -82,6 +83,27 @@ int main() {
                   "pdfium.dll") ==
               "https://github.com/JustinANelson/HazardBytes/releases/latest/download/pdfium.dll");
 
+        // 4b. A failed update (missing dependency) leaves the installed app untouched
+        {
+            const auto broken_repo = tmp / "broken_repo";
+            std::filesystem::create_directories(broken_repo, ec);
+            { std::ofstream out(broken_repo / "source.bin", std::ios::binary); out << "abc"; }
+            { std::ofstream out(pkg_dest / "source.bin", std::ios::binary | std::ios::trunc); out << "OLD"; }
+            hb::toolbox::AppCatalogEntry broken = pkg;
+            broken.download_url = (broken_repo / "source.bin").string();
+            CHECK(!hb::toolbox::download_app_with_deps(broken, pkg_dest).ok);
+            CHECK(std::filesystem::exists(pkg_dest / "pdfium.dll", ec));
+            std::ifstream in(pkg_dest / "source.bin", std::ios::binary);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(body == "OLD");
+        }
+        // 4c. A successful update replaces both files and cleans up its staging folder
+        {
+            CHECK(hb::toolbox::download_app_with_deps(pkg, pkg_dest).ok);
+            CHECK(hb::sha256_file_hex(pkg_dest / "source.bin") == abc_sha);
+            CHECK(!std::filesystem::exists(pkg_dest / ".hb_staging", ec));
+        }
+
         // 5. SHA256SUMS.txt parsing
         const std::string sums_text =
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  hb_pdf.exe\n"
@@ -143,8 +165,27 @@ int main() {
         // 10. read_exe_product_version returns empty cleanly on non-PE files
         CHECK(hb::toolbox::read_exe_product_version(src).empty());
 
-        // 11. default_catalog has 11 apps
-        CHECK(hb::toolbox::default_catalog().size() == 11);
+        // 11. default_catalog has 10 apps
+        CHECK(hb::toolbox::default_catalog().size() == 10);
+
+        // 11b. Downloads are tied to this exact version, never "releases/latest"
+        for (const auto& app : hb::toolbox::default_catalog()) {
+            CHECK(app.download_url == hb::toolbox::release_asset_url(std::string("v") + hb::kVersion, app.exe_name));
+        }
+        CHECK(hb::toolbox::catalog_for_release(hb::toolbox::default_catalog(), "v9.9.9")[0].download_url ==
+              "https://github.com/JustinANelson/HazardBytes/releases/download/v9.9.9/hb_sweep.exe");
+
+        // 11c. Update check reads the newest release and never offers a downgrade
+        CHECK(hb::toolbox::parse_newest_release_tag(
+                  "<link href=\"https://github.com/a/b/releases\"/><link href=\"https://github.com/a/b/releases/tag/v0.1.0-alpha.8\"/>"
+                  "<link href=\"https://github.com/a/b/releases/tag/v0.1.0-alpha.6\"/>") == "v0.1.0-alpha.8");
+        CHECK(hb::toolbox::parse_newest_release_tag("no releases").empty());
+        CHECK(hb::toolbox::is_newer_version("v0.1.0-alpha.10", "0.1.0-alpha.8"));
+        CHECK(!hb::toolbox::is_newer_version("v0.1.0-alpha.6", "0.1.0-alpha.8"));
+        CHECK(!hb::toolbox::is_newer_version("v0.1.0-alpha.8", "0.1.0-alpha.8"));
+        CHECK(hb::toolbox::is_newer_version("v0.1.0", "0.1.0-alpha.8"));
+        CHECK(hb::toolbox::is_newer_version("v0.1.0-beta.1", "0.1.0-alpha.8"));
+        CHECK(!hb::toolbox::is_newer_version("nonsense", "0.1.0-alpha.8"));
 
         // 12. verify_local_manifest checks match, mismatch, and missing entries
         std::unordered_map<std::string, std::string> sums;
@@ -155,9 +196,9 @@ int main() {
         CHECK(hb::toolbox::verify_local_manifest(src, sums) == hb::toolbox::VerifyState::Mismatch);
         CHECK(hb::toolbox::verify_local_manifest(tmp / "nonexistent.exe", sums) == hb::toolbox::VerifyState::Unchecked);
 
-        // 13. default_recommended_apps has 14 companion apps & detect_recommended_app_exe works
+        // 13. default_recommended_apps has 15 companion apps & detect_recommended_app_exe works
         const auto recs = hb::toolbox::default_recommended_apps();
-        CHECK(recs.size() == 14);
+        CHECK(recs.size() == 15);
         for (const auto& r : recs) {
             CHECK(!r.id.empty());
             CHECK(!r.name.empty());

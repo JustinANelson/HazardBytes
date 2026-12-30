@@ -528,7 +528,7 @@ int main(int argc, char** argv) {
         auto mode_btn = [&](const char* lbl, int m) {
             const bool active = (app.view_mode == m);
             if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(hb::ui::kHazardAmber.x, hb::ui::kHazardAmber.y, hb::ui::kHazardAmber.z, 0.28f));
-            if (ImGui::SmallButton(lbl)) app.view_mode = m;
+            if (hb::ui::compact_button(lbl)) app.view_mode = m;
             if (active) ImGui::PopStyleColor();
         };
         mode_btn("ASCII", 0); ImGui::SameLine(0.0f, 4.0f);
@@ -537,12 +537,12 @@ int main(int argc, char** argv) {
         ImGui::SameLine(0.0f, 12.0f); ImGui::Checkbox("Timestamps", &app.show_timestamps);
         ImGui::SameLine(0.0f, 10.0f); ImGui::Checkbox("Auto-Scroll", &app.auto_scroll);
         ImGui::SameLine(0.0f, 12.0f);
-        if (ImGui::SmallButton("Save Log...")) {
+        if (hb::ui::compact_button("Save Log...")) {
             static const SDL_DialogFileFilter filters[] = {{"Log files", "log;txt"}};
             SDL_ShowSaveFileDialog(on_save_picked, &save_pick, window, filters, 1, "serial_session.log");
         }
         ImGui::SameLine(0.0f, 6.0f);
-        if (ImGui::SmallButton("Clear")) {
+        if (hb::ui::compact_button("Clear")) {
             app.chunks.clear();
             app.rx_bytes = 0;
             app.tx_bytes = 0;
@@ -652,7 +652,7 @@ int main(int argc, char** argv) {
                 ImGui::SetTooltip("%s%s", m.is_hex ? "[HEX] " : "", m.payload.c_str());
             }
             ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton("x")) del_idx = i;
+            if (hb::ui::compact_button("x")) del_idx = i;
             ImGui::PopID();
         }
         if (del_idx >= 0) app.macros.erase(app.macros.begin() + del_idx);

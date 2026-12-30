@@ -41,7 +41,11 @@ DownloadResult download_file_verified(const std::string& url_or_path,
 // Parses "<64-hex>  <filename>" lines from a SHA256SUMS.txt manifest.
 std::unordered_map<std::string, std::string> parse_sha256sums(std::string_view text);
 std::unordered_map<std::string, std::string> fetch_sha256sums(const std::string& url_or_path);
-// Queries GitHub Releases latest redirect tag (returns e.g. "v0.1.0-alpha.4" or empty on offline/error).
+// Newest release tag in a GitHub releases.atom feed, or empty.
+std::string parse_newest_release_tag(std::string_view atom_feed);
+// Semantic version comparison; a leading "v" is ignored. False if either is not a version.
+bool is_newer_version(std::string_view candidate, std::string_view current);
+// Newest GitHub release tag, including pre-releases (returns e.g. "v0.1.0-alpha.4" or empty on offline/error).
 std::string fetch_latest_release_tag(const std::string& repo_slug = "JustinANelson/HazardBytes");
 
 } // namespace hb::toolbox

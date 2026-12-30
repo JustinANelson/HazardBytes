@@ -43,6 +43,18 @@ bool file_exists(const std::filesystem::path& p) {
 
 } // namespace
 
+std::string release_asset_url(std::string_view tag, std::string_view filename) {
+    return "https://github.com/JustinANelson/HazardBytes/releases/download/" + std::string(tag) + "/" +
+           std::string(filename);
+}
+
+std::vector<AppCatalogEntry> catalog_for_release(std::vector<AppCatalogEntry> catalog, std::string_view tag) {
+    for (auto& app : catalog) {
+        app.download_url = release_asset_url(tag, app.exe_name);
+    }
+    return catalog;
+}
+
 std::vector<AppCatalogEntry> default_catalog() {
     return {
         AppCatalogEntry{
@@ -52,7 +64,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "NTFS disk analyzer, treemap, SHA-256 duplicates, safe cache cleanup, startup audit & file triage.",
             "hb_sweep.exe",
             {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_sweep.exe",
+            release_asset_url(std::string("v") + hb::kVersion, "hb_sweep.exe"),
             "",
             4923904,
             false,
@@ -64,7 +76,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "PDFium viewer & AEC markup: copy/paste, Split/Diff, Cloud, Measure, stamps, Flatten & bookmarks.",
             "hb_pdf.exe",
             {"pdfium.dll"},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_pdf.exe",
+            release_asset_url(std::string("v") + hb::kVersion, "hb_pdf.exe"),
             "",
             4630016 + 7876608,
             false,
@@ -76,7 +88,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "Multi-threaded batch image resizer, rename, adjust, EXIF strip & Image-to-PDF (JPG/PNG/BMP).",
             "hb_convert.exe",
             {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_convert.exe",
+            release_asset_url(std::string("v") + hb::kVersion, "hb_convert.exe"),
             "",
             0,
             false,
@@ -88,19 +100,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "Offline Markdown scratchpad with live split preview, [[wiki links]], tags, checklists & snippets.",
             "hb_pad.exe",
             {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_pad.exe",
-            "",
-            0,
-            false,
-        },
-        AppCatalogEntry{
-            "drop",
-            "HazardBytes Drop",
-            hb::kVersion,
-            "Zero-account LAN TCP transfer with AES-256-GCM encryption, resume, QR pairing & clipboard beam.",
-            "hb_drop.exe",
-            {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_drop.exe",
+            release_asset_url(std::string("v") + hb::kVersion, "hb_pad.exe"),
             "",
             0,
             false,
@@ -112,7 +112,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "Offline screenshot snip, annotate & redact: arrows, boxes, highlights, step pins, pixelate & blur.",
             "hb_capture.exe",
             {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_capture.exe",
+            release_asset_url(std::string("v") + hb::kVersion, "hb_capture.exe"),
             "",
             0,
             false,
@@ -124,7 +124,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "Instant native C++ image viewer with async folder scan, prefetch, Compare & EXIF info.",
             "hb_view.exe",
             {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_view.exe",
+            release_asset_url(std::string("v") + hb::kVersion, "hb_view.exe"),
             "",
             0,
             false,
@@ -136,7 +136,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "Offline LAN scanner (ARP+ICMP), OUI lookup, TCP port probe, ping sparkline, active connections & WoL.",
             "hb_net.exe",
             {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_net.exe",
+            release_asset_url(std::string("v") + hb::kVersion, "hb_net.exe"),
             "",
             0,
             false,
@@ -148,7 +148,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "Homelab & project control deck: 1-click SSH/RDP/Web/SMB/Folder launch, live health checks, WoL & snippets.",
             "hb_deck.exe",
             {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_deck.exe",
+            release_asset_url(std::string("v") + hb::kVersion, "hb_deck.exe"),
             "",
             0,
             false,
@@ -160,7 +160,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "Instant multi-GB log viewer & live tail with color highlights, regex filtering, bookmarks & JSON pretty-print.",
             "hb_log.exe",
             {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_log.exe",
+            release_asset_url(std::string("v") + hb::kVersion, "hb_log.exe"),
             "",
             0,
             false,
@@ -172,7 +172,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "Modern auto-reconnecting COM/serial console with timestamps, ASCII/Hex view, DTR/RTS & saved macros.",
             "hb_serial.exe",
             {},
-            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_serial.exe",
+            release_asset_url(std::string("v") + hb::kVersion, "hb_serial.exe"),
             "",
             0,
             false,
@@ -226,6 +226,10 @@ std::vector<RecommendedAppEntry> default_recommended_apps() {
          "Zero-config WireGuard mesh VPN for secure remote homelab access.",
          "Tailscale.Tailscale", "https://tailscale.com/",
          {"tailscale-ipn.exe", "tailscale.exe"}, {"Tailscale"}},
+        {"localsend", "LocalSend", "Security & Sync",
+         "Open-source encrypted LAN file & text sharing across PC, Mac, Linux & phones.",
+         "LocalSend.LocalSend", "https://localsend.org/",
+         {"localsend_app.exe", "LocalSend.exe"}, {"LocalSend"}},
         {"mpv", "mpv", "Media",
          "Minimal, hardware-accelerated open-source media player.",
          "shinchiro.mpv", "https://mpv.io/",
@@ -368,40 +372,74 @@ DownloadResult download_app_with_deps(const AppCatalogEntry& app,
         return res;
     }
 
-    const std::filesystem::path exe_dest = dest_dir / app.exe_name;
-    res = download_file_verified(app.download_url, exe_dest, exe_sha, cancel_flag, progress);
-    if (!res.ok) {
-        return res;
-    }
-
-    // Download every companion runtime dependency (e.g. pdfium.dll) into the same folder.
-    std::vector<std::filesystem::path> fetched_deps;
     for (const std::string& dep : app.extra_files) {
-        const std::string dep_url = derive_sibling_url(app.download_url, dep);
-        const std::string dep_sha = expected_for(dep, {});
-        if (strict_sha256 && is_remote_http && dep_sha.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(exe_dest, ec);
-            for (const auto& prev : fetched_deps) std::filesystem::remove(prev, ec);
-            DownloadResult fail{};
-            fail.error = "Refused unverified dependency " + dep + " (missing SHA-256 entry).";
-            return fail;
+        if (strict_sha256 && is_remote_http && expected_for(dep, {}).empty()) {
+            res.error = "Refused unverified dependency " + dep + " (missing SHA-256 entry).";
+            return res;
         }
-        const std::filesystem::path dep_dest = dest_dir / dep;
-        const DownloadResult dep_res = download_file_verified(dep_url, dep_dest, dep_sha, cancel_flag, progress);
-        if (!dep_res.ok) {
-            std::error_code ec;
-            std::filesystem::remove(exe_dest, ec);
-            for (const auto& prev : fetched_deps) {
-                std::filesystem::remove(prev, ec);
-            }
-            DownloadResult fail{};
-            fail.error = "Failed to fetch dependency " + dep + ": " + dep_res.error;
-            return fail;
-        }
-        fetched_deps.push_back(dep_dest);
     }
 
+    // Stage and verify every file before touching dest_dir, so a failed update never
+    // damages an app that is already installed.
+    std::vector<std::string> files{app.exe_name};
+    files.insert(files.end(), app.extra_files.begin(), app.extra_files.end());
+
+    const std::filesystem::path stage = dest_dir / ".hb_staging";
+    auto backup_of = [&](const std::string& f) { return stage / (f + ".bak"); };
+    auto drop_stage = [&]() {
+        std::error_code rm_ec;
+        for (const std::string& f : files) std::filesystem::remove(stage / f, rm_ec);
+        std::filesystem::remove(stage, rm_ec); // only succeeds when empty
+    };
+
+    for (const std::string& f : files) {
+        const bool is_exe = (f == app.exe_name);
+        const DownloadResult dl = download_file_verified(
+            is_exe ? app.download_url : derive_sibling_url(app.download_url, f),
+            stage / f, is_exe ? exe_sha : expected_for(f, {}), cancel_flag, progress);
+        if (!dl.ok) {
+            drop_stage();
+            DownloadResult fail{};
+            fail.error = is_exe ? dl.error : "Failed to fetch dependency " + f + ": " + dl.error;
+            return fail;
+        }
+        if (is_exe) res = dl;
+    }
+
+    // Swap the new files in, keeping the old ones until every file has been replaced.
+    std::vector<std::string> swapped;
+    for (const std::string& f : files) {
+        const std::filesystem::path dest = dest_dir / f;
+        std::error_code ec;
+        if (file_exists(dest)) std::filesystem::rename(dest, backup_of(f), ec);
+        if (!ec) {
+            std::filesystem::rename(stage / f, dest, ec);
+            if (ec && file_exists(backup_of(f))) {
+                std::error_code undo_ec;
+                std::filesystem::rename(backup_of(f), dest, undo_ec);
+            }
+        }
+        if (ec) {
+            const std::string reason = ec.message();
+            for (const std::string& done : swapped) {
+                std::error_code undo_ec;
+                std::filesystem::remove(dest_dir / done, undo_ec);
+                if (file_exists(backup_of(done))) {
+                    std::filesystem::rename(backup_of(done), dest_dir / done, undo_ec);
+                }
+            }
+            drop_stage();
+            DownloadResult fail{};
+            fail.error = "Could not replace " + f + " (is the app still running?): " + reason;
+            return fail;
+        }
+        swapped.push_back(f);
+    }
+    for (const std::string& f : files) {
+        std::error_code ec;
+        std::filesystem::remove(backup_of(f), ec);
+    }
+    drop_stage();
     return res;
 }
 

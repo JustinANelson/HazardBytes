@@ -48,7 +48,12 @@ struct RecommendedAppEntry {
     std::vector<std::string> known_subdirs;
 };
 
+// URL of a file in one exact release. GitHub's "releases/latest" skips pre-releases, so it can
+// serve older builds than the Toolbox asking for them.
+std::string release_asset_url(std::string_view tag, std::string_view filename);
 std::vector<AppCatalogEntry> default_catalog();
+// Same catalog, downloading from a different release tag.
+std::vector<AppCatalogEntry> catalog_for_release(std::vector<AppCatalogEntry> catalog, std::string_view tag);
 std::vector<RecommendedAppEntry> default_recommended_apps();
 std::filesystem::path detect_recommended_app_exe(const RecommendedAppEntry& app,
                                                  const std::filesystem::path& toolbox_dir,

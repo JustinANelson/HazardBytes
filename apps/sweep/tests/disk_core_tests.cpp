@@ -6,6 +6,7 @@
 #include "hb/disk/tree.hpp"
 #include "hb/disk/treemap.hpp"
 #include "hb/disk/triage.hpp"
+#include "hb/fs_links.hpp"
 #include "hb/portable.hpp"
 
 #include <cstdlib>
@@ -309,6 +310,36 @@ int main() {
         }
         CHECK(found_nm && found_empty);
         std::filesystem::remove_all(art_dir, snap_ec);
+
+        // 14. Cleanup must never follow a junction out of its target folder
+        const auto jn_dir = std::filesystem::temp_directory_path() / "hb_junction_test";
+        const auto jn_link = jn_dir / "target" / "link";
+        std::filesystem::remove(jn_link, snap_ec); // unlink a leftover junction before remove_all
+        std::filesystem::remove_all(jn_dir, snap_ec);
+        std::filesystem::create_directories(jn_dir / "target", snap_ec);
+        std::filesystem::create_directories(jn_dir / "outside" / "node_modules", snap_ec);
+        { std::ofstream out(jn_dir / "target" / "junk.tmp"); out << "junk"; }
+        { std::ofstream out(jn_dir / "outside" / "precious.txt"); out << "keep"; }
+        const std::string mk = "cmd /c mklink /J \"" + jn_link.string() + "\" \"" +
+                               (jn_dir / "outside").string() + "\" >nul";
+        CHECK(std::system(mk.c_str()) == 0);
+        CHECK(hb::is_link(jn_link));
+        CHECK(!hb::is_link(jn_dir / "target"));
+
+        hb::disk::CleanupTarget jn_target{};
+        jn_target.paths = {jn_dir / "target"};
+        CHECK(hb::disk::preview_cleanup_target(jn_target, 10).size() == 1);
+        std::vector<hb::disk::CleanupTarget> jn_list{jn_target};
+        hb::disk::analyze_cleanup_targets(jn_list);
+        CHECK(jn_list[0].file_count == 1);
+        for (const auto& a : hb::disk::find_empty_and_dev_artifacts(jn_dir / "target", 50)) {
+            CHECK(a.kind != "node_modules");
+        }
+        CHECK(hb::disk::clean_target(jn_target).files_removed == 1);
+        CHECK(std::filesystem::exists(jn_dir / "outside" / "precious.txt", snap_ec));
+        CHECK(std::filesystem::remove(jn_link, snap_ec));
+        CHECK(std::filesystem::exists(jn_dir / "outside" / "precious.txt", snap_ec));
+        std::filesystem::remove_all(jn_dir, snap_ec);
 #endif
     }
 

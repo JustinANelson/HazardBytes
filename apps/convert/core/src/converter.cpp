@@ -1,4 +1,5 @@
 #include "hb/convert/converter.hpp"
+#include "hb/fs_links.hpp"
 #include "hb/image_io.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -379,10 +380,15 @@ std::vector<std::filesystem::path> expand_image_paths(const std::vector<std::fil
         if (std::filesystem::is_regular_file(p, ec) && !ec) {
             if (is_supported_ext(p)) out.push_back(p);
         } else if (std::filesystem::is_directory(p, ec) && !ec) {
-            for (auto it = std::filesystem::recursive_directory_iterator(
-                     p, std::filesystem::directory_options::skip_permission_denied, ec);
-                 it != std::filesystem::recursive_directory_iterator(); ++it) {
-                if (ec) { ec.clear(); continue; }
+            std::error_code walk_ec;
+            std::filesystem::recursive_directory_iterator it(
+                p, std::filesystem::directory_options::skip_permission_denied, walk_ec);
+            const std::filesystem::recursive_directory_iterator end;
+            for (; !walk_ec && it != end; it.increment(walk_ec)) {
+                if (hb::is_link(it->path())) {
+                    it.disable_recursion_pending();
+                    continue;
+                }
                 if (it->is_regular_file(ec) && !ec && is_supported_ext(it->path())) {
                     out.push_back(it->path());
                 }

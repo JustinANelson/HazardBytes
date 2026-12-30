@@ -1182,7 +1182,7 @@ int main(int argc, char** argv) {
                     ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kAccentPdf);
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.08f, 0.12f, 1.0f));
                 }
-                if (ImGui::SmallButton(label)) app.tool = m;
+                if (hb::ui::compact_button(label)) app.tool = m;
                 if (active) ImGui::PopStyleColor(2);
                 if (ImGui::IsItemHovered() && tip != nullptr) ImGui::SetTooltip("%s", tip);
                 hb::ui::same_line_wrap(56.0f, 3.0f);
@@ -1198,7 +1198,7 @@ int main(int argc, char** argv) {
             ImGui::EndDisabled();
             tool_btn("Text", ToolMode::AddText, "Add editable text box");
             tool_btn("Comment", ToolMode::Comment, "Drop sticky-note comment");
-            if (ImGui::SmallButton("Stamp")) ImGui::OpenPopup("QuickStampsPopup");
+            if (hb::ui::compact_button("Stamp")) ImGui::OpenPopup("QuickStampsPopup");
             if (ImGui::BeginPopup("QuickStampsPopup")) {
                 static constexpr const char* kStamps[] = {
                     "FIELD VERIFIED", "REVISED", "FOR REVIEW", "APPROVED", "DO NOT SCALE"
@@ -1280,18 +1280,18 @@ int main(int argc, char** argv) {
             }
             ImGui::SameLine(0.0f, 6.0f);
             ImGui::BeginDisabled(app.undo_stack.empty());
-            if (ImGui::SmallButton("Undo")) app.undo();
+            if (hb::ui::compact_button("Undo")) app.undo();
             ImGui::EndDisabled();
             ImGui::SameLine(0.0f, 3.0f);
             ImGui::BeginDisabled(app.redo_stack.empty());
-            if (ImGui::SmallButton("Redo")) app.redo();
+            if (hb::ui::compact_button("Redo")) app.redo();
             ImGui::EndDisabled();
             ImGui::SameLine(0.0f, 3.0f);
             ImGui::BeginDisabled(app.selected_markup_id == 0);
-            if (ImGui::SmallButton("Del")) app.erase_markup(app.selected_markup_id);
+            if (hb::ui::compact_button("Del")) app.erase_markup(app.selected_markup_id);
             ImGui::EndDisabled();
             ImGui::SameLine(0.0f, 6.0f);
-            if (ImGui::SmallButton("Tool Chest")) ImGui::OpenPopup("ToolChestPopup");
+            if (hb::ui::compact_button("Tool Chest")) ImGui::OpenPopup("ToolChestPopup");
             if (ImGui::BeginPopup("ToolChestPopup")) {
                 ImGui::TextDisabled("AEC Markup Presets");
                 ImGui::Separator();
@@ -1312,7 +1312,7 @@ int main(int argc, char** argv) {
                 ImGui::SetNextItemWidth(160.0f);
                 ImGui::InputTextWithHint("##new_preset", "Preset name...", app.new_preset_buf, sizeof(app.new_preset_buf));
                 ImGui::SameLine();
-                if (ImGui::SmallButton("+ Save") && app.new_preset_buf[0] != '\0') {
+                if (hb::ui::compact_button("+ Save") && app.new_preset_buf[0] != '\0') {
                     app.tool_chest.push_back(PdfAppState::ToolPreset{
                         app.new_preset_buf, static_cast<int>(app.tool), app.color_idx, app.stroke_width, app.font_size});
                     app.new_preset_buf[0] = '\0';
@@ -1354,7 +1354,7 @@ int main(int argc, char** argv) {
                         for (int i = 0; i < static_cast<int>(app.custom_bookmarks.size()); ++i) {
                             const auto& b = app.custom_bookmarks[i];
                             ImGui::PushID(i);
-                            if (ImGui::SmallButton("x")) {
+                            if (hb::ui::compact_button("x")) {
                                 app.custom_bookmarks.erase(app.custom_bookmarks.begin() + i);
                                 hb::pdf::save_custom_bookmarks(app.doc.path(), app.custom_bookmarks);
                                 ImGui::PopID();
@@ -1398,13 +1398,13 @@ int main(int argc, char** argv) {
                     ImGui::Checkbox("Match case", &app.search_match_case);
                     if (!app.search_matches.empty()) {
                         ImGui::SameLine();
-                        if (ImGui::SmallButton("<")) {
+                        if (hb::ui::compact_button("<")) {
                             app.active_match_idx = (app.active_match_idx - 1 + static_cast<int>(app.search_matches.size())) %
                                                    static_cast<int>(app.search_matches.size());
                             app.go_to_page(app.search_matches[app.active_match_idx].page_index);
                         }
                         ImGui::SameLine();
-                        if (ImGui::SmallButton(">")) {
+                        if (hb::ui::compact_button(">")) {
                             app.active_match_idx = (app.active_match_idx + 1) % static_cast<int>(app.search_matches.size());
                             app.go_to_page(app.search_matches[app.active_match_idx].page_index);
                         }
@@ -1439,13 +1439,13 @@ int main(int argc, char** argv) {
                     ImGui::SetNextItemWidth(-1.0f);
                     ImGui::InputTextWithHint("##mk_filter", "Filter markups...", app.markup_filter_buf, sizeof(app.markup_filter_buf));
                     ImGui::BeginDisabled(app.markups.empty());
-                    if (ImGui::SmallButton("Export CSV")) {
+                    if (hb::ui::compact_button("Export CSV")) {
                         static constexpr SDL_DialogFileFilter kCsv[] = {{"CSV files", "csv"}, {"All files", "*"}};
                         std::string def = (app.doc.is_open() ? app.doc.path().stem().string() : std::string("doc")) + "_markups.csv";
                         SDL_ShowSaveFileDialog(on_path_picked, &app.export_csv_pick, window, kCsv, 2, def.c_str());
                     }
                     ImGui::SameLine(0.0f, 4.0f);
-                    if (ImGui::SmallButton("Export MD")) {
+                    if (hb::ui::compact_button("Export MD")) {
                         static constexpr SDL_DialogFileFilter kMd[] = {{"Markdown", "md"}, {"All files", "*"}};
                         std::string def = (app.doc.is_open() ? app.doc.path().stem().string() : std::string("doc")) + "_markups.md";
                         SDL_ShowSaveFileDialog(on_path_picked, &app.export_md_pick, window, kMd, 2, def.c_str());
@@ -1498,7 +1498,7 @@ int main(int argc, char** argv) {
                                 app.unsaved_changes = true;
                             }
                         }
-                        if (ImGui::SmallButton("Delete Markup")) app.erase_markup(sel->id);
+                        if (hb::ui::compact_button("Delete Markup")) app.erase_markup(sel->id);
                     }
                     ImGui::EndTabItem();
                 }

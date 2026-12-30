@@ -826,18 +826,18 @@ int main(int argc, char** argv) {
                                            "%s", h.method.c_str());
 
                         ImGui::TableSetColumnIndex(6);
-                        if (ImGui::SmallButton("Ports")) {
+                        if (hb::ui::compact_button("Ports")) {
                             copy_to_buf(app.port_host_buf, sizeof(app.port_host_buf), h.ip);
                             app.pending_tab = 1;
                         }
                         ImGui::SameLine(0.0f, 4.0f);
-                        if (ImGui::SmallButton("Ping")) {
+                        if (hb::ui::compact_button("Ping")) {
                             copy_to_buf(app.ping_host_buf, sizeof(app.ping_host_buf), h.ip);
                             app.pending_tab = 2;
                         }
                         ImGui::SameLine(0.0f, 4.0f);
                         ImGui::BeginDisabled(h.mac.empty());
-                        if (ImGui::SmallButton("WoL")) {
+                        if (hb::ui::compact_button("WoL")) {
                             copy_to_buf(app.wol_mac_buf, sizeof(app.wol_mac_buf), h.mac);
                             app.pending_tab = 4;
                         }

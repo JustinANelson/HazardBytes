@@ -650,7 +650,7 @@ int main(int argc, char** argv) {
 
                 ImGui::SameLine(250.0f);
                 auto launch_btn = [&](const char* lbl, auto fn) {
-                    if (ImGui::SmallButton(lbl)) {
+                    if (hb::ui::compact_button(lbl)) {
                         app.selected_id = e.id;
                         std::string err;
                         if (!fn(&err)) app.show_toast(err.empty() ? "Launch failed." : err);
@@ -672,14 +672,14 @@ int main(int argc, char** argv) {
                     launch_btn("Term", [&](std::string* er) { return hb::deck::launch_terminal_in_folder(e.folder_path, er); });
                 }
                 if (!e.mac.empty()) {
-                    if (ImGui::SmallButton("WoL")) {
+                    if (hb::ui::compact_button("WoL")) {
                         std::string err;
                         const bool ok = hb::net::send_wake_on_lan(e.mac, "255.255.255.255", 9, &err);
                         app.show_toast(ok ? ("Sent WoL magic packet to " + e.mac) : err);
                     }
                     ImGui::SameLine(0.0f, 4.0f);
                 }
-                if (ImGui::SmallButton("Check")) app.start_check_one(e);
+                if (hb::ui::compact_button("Check")) app.start_check_one(e);
 
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
@@ -740,7 +740,7 @@ int main(int argc, char** argv) {
             if (!e.folder_path.empty()) ImGui::TextWrapped("Folder: %s", e.folder_path.c_str());
             if (!e.custom_cmd.empty()) {
                 ImGui::Spacing();
-                if (ImGui::SmallButton("Run Custom Command")) {
+                if (hb::ui::compact_button("Run Custom Command")) {
                     std::string err;
                     if (!hb::deck::launch_custom_command(e.custom_cmd, e.folder_path, &err)) {
                         app.show_toast(err);
@@ -763,7 +763,7 @@ int main(int argc, char** argv) {
             } else {
                 for (std::size_t si = 0; si < e.snippets.size(); ++si) {
                     ImGui::PushID(static_cast<int>(si));
-                    if (ImGui::SmallButton("Copy")) {
+                    if (hb::ui::compact_button("Copy")) {
                         ImGui::SetClipboardText(e.snippets[si].c_str());
                         app.show_toast("Copied snippet.");
                     }

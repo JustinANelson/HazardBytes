@@ -204,7 +204,7 @@ std::string draw_markdown_preview(std::string_view content, bool dark) {
         for (const auto& lk : links) {
             ImGui::SameLine(0.0f, 6.0f);
             const std::string lbl = "[[" + lk + "]]";
-            if (ImGui::SmallButton(lbl.c_str())) clicked_link = lk;
+            if (hb::ui::compact_button(lbl.c_str())) clicked_link = lk;
         }
     }
     return clicked_link;
@@ -522,7 +522,7 @@ int main(int argc, char** argv) {
                     ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
                 }
-                if (ImGui::SmallButton(tag.c_str())) {
+                if (hb::ui::compact_button(tag.c_str())) {
                     if (active_tag) search_buf[0] = '\0';
                     else std::snprintf(search_buf, sizeof(search_buf), "%s", tag.c_str());
                 }
@@ -577,12 +577,12 @@ int main(int argc, char** argv) {
         ImGui::TextDisabled("Reusable Snippets");
         for (const auto& s : snippets) {
             ImGui::PushID(s.name.c_str());
-            if (ImGui::SmallButton("Copy")) {
+            if (hb::ui::compact_button("Copy")) {
                 ImGui::SetClipboardText(hb::pad::load_text_file(s.path).c_str());
                 toast = "Copied snippet: " + s.name;
             }
             ImGui::SameLine();
-            if (ImGui::SmallButton("Ins")) {
+            if (hb::ui::compact_button("Ins")) {
                 insert_at_cursor("\n" + hb::pad::load_text_file(s.path));
                 toast = "Inserted snippet: " + s.name;
             }
@@ -642,9 +642,9 @@ int main(int argc, char** argv) {
             ImGui::TextUnformatted("Modified externally on disk:");
             ImGui::PopStyleColor();
             ImGui::SameLine();
-            if (ImGui::SmallButton("Reload")) open_note(active_path);
+            if (hb::ui::compact_button("Reload")) open_note(active_path);
             ImGui::SameLine();
-            if (ImGui::SmallButton("Keep Mine")) {
+            if (hb::ui::compact_button("Keep Mine")) {
                 std::error_code ec;
                 active_disk_mtime = std::filesystem::last_write_time(active_path, ec);
                 has_disk_mtime = !ec;

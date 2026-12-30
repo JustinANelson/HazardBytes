@@ -2,7 +2,7 @@
 
 Free, open-source (MIT), fast, low-memory, zero-account, zero-telemetry utilities built in C++20 for Windows first, then Android.
 
-All 12 standalone apps share a unified **Machined Carbon + Hazard Amber** (Dark) and low-glare **Warm Vellum** (Light) UI, with Segoe UI Regular/Bold + Consolas Monospace typography, responsive wrapping toolbars, true 0% idle CPU (`SDL_WaitEvent`), and zero external runtime installers (only `hb_pdf.exe` ships with its companion Apache-2.0 `pdfium.dll`).
+All 11 standalone apps share a unified **Machined Carbon + Hazard Amber** (Dark) and low-glare **Warm Vellum** (Light) UI, with Segoe UI Regular/Bold + Consolas Monospace typography, responsive wrapping toolbars, true 0% idle CPU (`SDL_WaitEvent`), and zero external runtime installers (only `hb_pdf.exe` ships with its companion Apache-2.0 `pdfium.dll`).
 
 ## What Each App Replaces & Why
 
@@ -13,7 +13,6 @@ All 12 standalone apps share a unified **Machined Carbon + Hazard Amber** (Dark)
 | **PDF** (`hb_pdf.exe` + `pdfium.dll`) | Adobe Acrobat Reader DC, Bluebeam Revu / PDF-XChange *(paid/heavy)*, SumatraPDF *(no markups)* | Acrobat is bloated with background updaters and cloud upsells; Bluebeam/PDF-XChange are expensive; SumatraPDF intentionally omits markups. `hb_pdf` pairs fast Apache-2.0 PDFium rendering with construction-grade markups, calibrated Measure/Area/Count takeoffs, Flatten submittal mode, AEC Tool Chest presets, Split/Red-Blue Diff, and Pages extract/merge. |
 | **Convert** (`hb_convert.exe`) | FastStone Photo Resizer *(closed-source / paid commercially)*, Caesium, ExifCleaner, PowerToys Image Resizer | FastStone requires commercial licenses and has a dated UI; PowerToys shell extensions break across OS updates; ExifCleaner fails on non-standard headers. `hb_convert` offers multi-threaded EXIF auto-orient & GPS stripping, Target Max File Size binary search, FastStone-inspired Resize/Batch Rename/Adjust tabs, Rename-Only mode, Before/After preview, and zero-dep Image-to-PDF combine. |
 | **Pad** (`hb_pad.exe`) | Windows Notepad *(AI/Copilot bloat)*, Notepad++ *(broken Markdown preview plugins)*, Obsidian *(closed-source/Electron)*, Joplin *(opaque SQLite DB/sync overwrites)* | Plain UTF-8 `.md` files you own with atomic writes, live split Markdown preview, `[[wiki links]]`, `#tags`, `Ctrl+P` switcher, external-change conflict warning, HTML export, checklists, and reusable snippets. |
-| **Drop** (`hb_drop.exe`) | LocalSend *(VLAN/overwrite quirks)*, PairDrop *(WebRTC/NAT/tab-sleep drops)*, Warpinator *(multi-GB failure/folder resets)*, cloud-upload link sites | Zero-account LAN-only TCP transfer with manual IP + UDP discovery, LAN-first adapter sorting, Windows CNG **AES-256-GCM (`HBD3`)** encryption, `.part` resume, conflict policies (`Skip`/`Auto-Rename`/`Overwrite`), QR pairing, and `Ctrl+V` clipboard image beaming. |
 | **Capture** (`hb_capture.exe`) | ShareX *(scope creep, dense menus, editor quirks, recent UI/AI backlash)*, Greenshot *(semi-abandoned)*, Snagit *(paid)*, Windows Snipping Tool *(Copilot bloat)* | Instant portable snip -> annotate -> redact (`Arrow`, `Box`, `Highlight`, `Step Pins`, `Text`, `Pixelate`, `Blur`, `Pin Top`) with zero cloud traps or `.NET` overhead. |
 | **View** (`hb_view.exe`) | Windows Photos *(slow/OneDrive/AI)*, IrfanView & FastStone Viewer *(closed-source / commercially paid / 1990s UI)*, ImageGlass *(.NET folder-scan lag)*, Nomacs *(maintenance struggles)* | Instant native C++20 viewer with EXIF auto-orient, async folder indexing, cancellable prev/next prefetch, side-by-side Compare, Info panel, and 1-click handoff to `hb_convert`. |
 | **Net** (`hb_net.exe`) | Angry IP Scanner *(Java runtime)*, Advanced IP Scanner *(installer bloat/bundles)*, Fing Desktop *(account/upsell)*, Sysinternals TCPView, NirSoft network tools | Zero-dependency, zero-admin offline LAN scanner (`ARP` + `ICMP`), built-in IEEE OUI vendor lookup, multi-threaded TCP port probe, live ping latency sparkline, on-demand active connections (`TCP`/`UDP` + PID/process), DNS lookup, and Wake-on-LAN - with no background daemon or telemetry. |
@@ -21,10 +20,10 @@ All 12 standalone apps share a unified **Machined Carbon + Hazard Amber** (Dark)
 | **Log** (`hb_log.exe`) | BareTail *(2006 abandonware)*, Notepad++/VS Code *(choke on multi-GB logs)*, glogg/klogg *(Qt-heavy)* | Non-locking streaming reader for multi-GB logs on minimal RAM, live `Tail` with rotation detection, substring/regex filter, color severity highlights, bookmarks, and automatic JSON-line pretty-print inspector. |
 | **Serial** (`hb_serial.exe`) | PuTTY *(no timestamps/hex/auto-reconnect)*, Tera Term *(dated UI)* | Modern Win32 COM/serial console with SetupAPI friendly names, **automatic reconnect** on USB unplug/reboot, TX/RX timestamps, ASCII/Hex/Split views, DTR/RTS toggles, session logging, and saved quick macros. |
 
-## Suite Apps (`v0.1.0-alpha.7`)
+## Suite Apps (`v0.1.0-alpha.8`)
 
 0. **HazardBytes Toolbox** (`apps/toolbox` - `hb_toolbox.exe`)
-   - 3x4 11-app launcher & verified downloader (+ slot #12 **Custom & Recommended**) with **atomic `MoveFileExW` replacement**, **strict SHA-256 enforcement** against `SHA256SUMS.txt` (with `VERIFIED` / `MISMATCH` badges), **unified global `Update All` progress bar**, offline USB/LAN repo support, **Check Updates**, one-click **Export USB Kit...**, **Run Once (Zero-Trace)** ephemeral launcher, built-in **Quick Run (No Install)** 1-time actions (Cleanup, Folder Scan, Startup Audit, File Triage), and a **Recommended & Custom** tab that auto-detects, launches, pins, locates portable copies, and offers 1-click WinGet installs for 14 curated companion apps we deliberately don't replace.
+   - 10-app launcher & verified downloader plus a **Custom & Recommended** card, with **atomic `MoveFileExW` replacement**, **strict SHA-256 enforcement** against `SHA256SUMS.txt` (with `VERIFIED` / `MISMATCH` badges), **unified global `Update All` progress bar**, offline USB/LAN repo support, **Check Updates**, one-click **Export USB Kit...**, **Run Once (Zero-Trace)** ephemeral launcher, built-in **Quick Run (No Install)** 1-time actions (Cleanup, Folder Scan, Startup Audit, File Triage), and a **Recommended & Custom** tab that auto-detects, launches, pins, locates portable copies, and offers 1-click WinGet installs for 15 curated companion apps we deliberately don't replace.
 1. **HazardBytes Sweep** (`apps/sweep` - `hb_sweep.exe` / `hb_sweep_cli.exe`)
    - All-in-one on-demand file, storage, cleanup, and offline security triage utility:
      - **Explorer & Treemap** - Read-only NTFS MFT scanner (when elevated) with parallel `FindFirstFileExW` fallback, `Alloc Size` (`GetCompressedFileSizeW`) toggle, **OneDrive cloud-placeholder guard** (reports `0` local bytes, never triggers downloads), squarified treemap with hover tooltips & right-click menu, and folder snapshot save/diff (`Save Snap` / `Diff Snap`).
@@ -41,31 +40,30 @@ All 12 standalone apps share a unified **Machined Carbon + Hazard Amber** (Dark)
    - Offline multi-threaded batch image resizer, compressor & format converter (JPG/PNG/BMP) with a FastStone-inspired 3-tab options strip: **Resize & Format** (`Longest Edge`, `Percentage`, `Fit Box`, `Exact Stretch`, `No Upscale`, saved `Preset` dropdown, **auto-EXIF orientation** + full GPS/EXIF stripping, **Target Max File Size** binary search `<= 500 KB`..`<= 5 MB`, 5×7 **Field Stamp**), **Batch Rename** (`Find`/`Replace`, `{name}`/`{w}`/`{h}`/`{seq}`/`{date}` tokens, `Start #`, **Rename Only** mode, live `Original -> New` queue preview), and **Adjust & Output** (`Rotate`, `Flip H/V`, `Grayscale`, `Bright`/`Contrast`, `Keep Subfolders`, `If exists` conflict policy, `Keep Date`). Also includes recursive folder drop, clickable Before/After preview with estimated output size, and zero-dependency **Image-to-PDF** combine (`Export PDF...`).
 4. **HazardBytes Pad** (`apps/pad` - `hb_pad.exe`)
    - Offline plain-text/Markdown notes & reusable RFI / punch-list / field-verification snippets with **atomic auto-save** (`MoveFileExW`), **global content search**, split live Markdown preview, `[[wiki links]]`, `Ctrl+P` quick switcher, external-change reload guard, HTML export, interactive **Checklists** panel, and **Pin Top** (`Always on Top`).
-5. **HazardBytes Drop** (`apps/drop` - `hb_drop.exe`)
-   - Zero-account LAN-only TCP file & clipboard transfer with **AES-256-GCM transport encryption (`HBD3`)**, **LAN-first adapter picker**, **UDP peer discovery** (`45891`), PIN + SHA-256 verification, **HBD2/HBD3 `.part` resume**, **Pause/Resume**, conflict policies (`Skip Identical`, `Auto-Rename`, `Overwrite`), **saved favorite peers**, QR pairing card, **Send Clipboard Image (`Ctrl+V`)**, and live sender/receiver progress.
-6. **HazardBytes Capture** (`apps/capture` - `hb_capture.exe`)
+5. **HazardBytes Capture** (`apps/capture` - `hb_capture.exe`)
    - Lightweight offline screenshot snip, annotate & redact tool: **Region Snip / Full Screen / Delay (`0s`/`2s`/`5s`)**, **From Clipboard**, **Arrow / Box / Highlight / Numbered Step Pins / Text**, **Pixelate & Box-Blur redaction**, **Pin Top**, Undo/Redo, and 1-click Copy or Save PNG.
-7. **HazardBytes View** (`apps/view` - `hb_view.exe`)
+6. **HazardBytes View** (`apps/view` - `hb_view.exe`)
    - Instant native C++20 image viewer: **async sibling folder indexing**, **zero-lag cancellable prefetching**, EXIF auto-orient, zoom/pan, **Rotate / Flip**, side-by-side **Compare**, **Info** metadata panel, Recycle Bin integration, and 1-click handoff to `hb_convert.exe`.
-8. **HazardBytes Net** (`apps/net` - `hb_net.exe`)
+7. **HazardBytes Net** (`apps/net` - `hb_net.exe`)
    - Offline LAN scanner, port probe & network diagnostics: **ARP + ICMP subnet sweep** with **built-in IEEE OUI vendor lookup** & optional reverse DNS, multi-threaded **TCP port probe** with service presets, **live Ping Monitor** with `ImDrawList` latency sparkline & loss/jitter KPIs, on-demand **Active Connections** (`TCP`/`UDP` mapped to PID/process name), **Forward/Reverse DNS lookup**, **Wake-on-LAN** magic packet sender, and CSV export.
-9. **HazardBytes Deck** (`apps/deck` - `hb_deck.exe`)
+8. **HazardBytes Deck** (`apps/deck` - `hb_deck.exe`)
    - Homelab & multi-project control deck stored in Git-friendly `deck.ini`: grouped entries with 1-click **SSH** (`wt.exe`/OpenSSH), **RDP**, **Web**, **SMB**, **Folder**, **Term**, and **Wake-on-LAN**, live TCP/ICMP health checks, `~/.ssh/config` & `hb_net` CSV import, notes, and copyable command snippets.
-10. **HazardBytes Log** (`apps/log` - `hb_log.exe`)
+9. **HazardBytes Log** (`apps/log` - `hb_log.exe`)
    - Non-locking streaming reader for multi-GB log files: live **Tail** with rotation detection, virtualized `ImGuiListClipper` view, substring/regex filter, color severity rules (`ERROR`/`WARN`/`INFO`/`DEBUG`), bookmarks, jump-to-line, and automatic **JSON-line pretty-print inspector**.
-11. **HazardBytes Serial** (`apps/serial` - `hb_serial.exe`)
+10. **HazardBytes Serial** (`apps/serial` - `hb_serial.exe`)
    - Modern Win32 COM/serial console: SetupAPI USB-serial discovery, **auto-reconnect** after unplug/board reboot, DTR/RTS controls, TX/RX timestamps, **ASCII / HEX / Split** views, command history, session log export, and persisted quick macros.
 
 *Anything requiring a 24/7 resident background service remains separate from Sweep.*
 
 ## What HazardBytes Deliberately Does NOT Replace
 
-HazardBytes focuses on gaps left by bloated, predatory, subscription-gated, or abandoned desktop utilities. Where existing free, lightweight tools already excel, we deliberately recommend using them — and **all 14 are curated in Toolbox's `Recommended & Custom` tab** (auto-detect, launch, locate portable `.exe`, pin, website, and 1-click WinGet install):
+HazardBytes focuses on gaps left by bloated, predatory, subscription-gated, or abandoned desktop utilities. Where existing free, lightweight tools already excel, we deliberately recommend using them — and **all 15 are curated in Toolbox's `Recommended & Custom` tab** (auto-detect, launch, locate portable `.exe`, pin, website, and 1-click WinGet install):
 
 - **File Archivers (`7-Zip`)** - Already tiny, native, open-source, commercially free, and battle-tested across 30+ archive formats.
 - **Hex Editors (`HxD` / `ImHex`)** - Already fast, native, and commercially free (with `ImHex` covering deep binary reverse engineering).
 - **Instant NTFS Filename Search (`Everything` by voidtools)** - Unmatched indexing speed and memory footprint on Windows.
 - **Terminals, SFTP & Dev Utilities (`Windows Terminal`, `WinSCP`, `DevToys`, `HeidiSQL`, `Bruno`)** - High-quality, free, open-source tools for homelabs and multi-project dev.
+- **LAN File & Clipboard Sharing (`LocalSend`)** - Free, open-source, encrypted, and runs on phones as well as PCs. HazardBytes Drop was retired in its favor.
 - **Password Managers, Sync & Mesh VPN (`KeePassXC`, `Syncthing`, `Tailscale`)** - Independently audited, mature tools we don't reinvent.
 - **Media Players & Video Transcoders (`mpv`, `LosslessCut`, `FFmpeg`)** - Mature, codec-complete open-source projects already own this space.
 - **24/7 Resident Antivirus / Background Security Daemons** - Rely on built-in Windows Defender alongside `hb_sweep`'s on-demand offline file triage; HazardBytes stays focused on on-demand tools with 0% background footprint.
@@ -94,20 +92,20 @@ HazardBytes apps are designed for locked-down and offline PCs:
 
 ## Downloads
 
-Download standalone, zero-dependency portable Windows executables and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/JustinANelson/HazardBytes/releases/latest):
+Download standalone, zero-dependency portable Windows executables and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/JustinANelson/HazardBytes/releases):
 
 - `hb_toolbox.exe`
 - `hb_sweep.exe` & `hb_sweep_cli.exe`
 - `hb_pdf.exe` & `pdfium.dll` (keep together in the same folder)
 - `hb_convert.exe`
 - `hb_pad.exe`
-- `hb_drop.exe`
 - `hb_capture.exe`
 - `hb_view.exe`
 - `hb_net.exe`
 - `hb_deck.exe`
 - `hb_log.exe`
 - `hb_serial.exe`
+- `THIRD_PARTY_NOTICES.txt`
 - `SHA256SUMS.txt`
 
 ## Build (Windows / MinGW-W64 + Ninja)
@@ -122,7 +120,6 @@ ctest --test-dir build/portable-release --output-on-failure
 .\build\portable-release\apps\pdf_reader\hb_pdf.exe --portable
 .\build\portable-release\apps\convert\hb_convert.exe --portable
 .\build\portable-release\apps\pad\hb_pad.exe --portable
-.\build\portable-release\apps\drop\hb_drop.exe --portable
 .\build\portable-release\apps\capture\hb_capture.exe --portable
 .\build\portable-release\apps\view\hb_view.exe --portable
 .\build\portable-release\apps\net\hb_net.exe --portable
@@ -133,4 +130,4 @@ ctest --test-dir build/portable-release --output-on-failure
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). Bundled third-party components are listed in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt), which should ship with every release.
