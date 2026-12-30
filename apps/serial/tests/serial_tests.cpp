@@ -24,6 +24,10 @@ int main() {
         CHECK(hb::serial::parse_hex_input("DEADBEEF", bytes, &err));
         CHECK(bytes.size() == 4 && bytes[0] == 0xDE && bytes[3] == 0xEF);
         CHECK(!hb::serial::parse_hex_input("ABC", bytes, &err));
+        CHECK(!hb::serial::parse_hex_input("01 ABC 2", bytes, &err));
+        CHECK(!hb::serial::parse_hex_input("0x", bytes, &err));
+        CHECK(hb::serial::parse_hex_input("1 3 0 0x2", bytes, &err));
+        CHECK(bytes == (std::vector<std::uint8_t>{1, 3, 0, 2})); // used to become 13 02
         CHECK(!hb::serial::parse_hex_input("ZZ", bytes, &err));
     }
 

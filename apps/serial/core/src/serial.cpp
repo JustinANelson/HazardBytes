@@ -1,11 +1,12 @@
 #include "hb/serial/serial.hpp"
+#include "hb/files.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <map>
+#include <sstream>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -92,9 +93,14 @@ bool SerialPort::open(const SerialConfig& cfg, std::string* err) {
     const std::wstring wdev = utf8_to_wide(dev_path);
     HANDLE h = CreateFileW(wdev.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        if (err) *err = "Failed to open " + cfg.port + " (error " + std::to_string(GetLastError()) + ").";
+        const DWORD code = GetLastError();
+        if (err) *err = code == ERROR_ACCESS_DENIED  ? cfg.port + " is in use by another program."
+                      : code == ERROR_FILE_NOT_FOUND ? cfg.port + " is not connected."
+                                                     : "Failed to open " + cfg.port + " (error " + std::to_string(code) + ").";
         return false;
     }
+
+    SetupComm(h, 1 << 20, 16384);
 
     DCB dcb{};
     dcb.DCBlength = sizeof(dcb);
@@ -112,6 +118,17 @@ bool SerialPort::open(const SerialConfig& cfg, std::string* err) {
     dcb.fDtrControl = cfg.dtr ? DTR_CONTROL_ENABLE : DTR_CONTROL_DISABLE;
     dcb.fRtsControl = cfg.rts ? RTS_CONTROL_ENABLE : RTS_CONTROL_DISABLE;
     dcb.fBinary = TRUE;
+    // Windows hands over whatever the previous program left behind: flow control that nobody asked
+    // for holds back sending, and the others drop or replace received bytes.
+    dcb.fParity = dcb.Parity != NOPARITY;
+    dcb.fOutxCtsFlow = FALSE;
+    dcb.fOutxDsrFlow = FALSE;
+    dcb.fDsrSensitivity = FALSE;
+    dcb.fOutX = FALSE;
+    dcb.fInX = FALSE;
+    dcb.fErrorChar = FALSE;
+    dcb.fNull = FALSE;
+    dcb.fAbortOnError = FALSE;
     if (!SetCommState(h, &dcb)) {
         if (err) *err = "SetCommState failed for " + cfg.port + ".";
         CloseHandle(h);
@@ -122,10 +139,9 @@ bool SerialPort::open(const SerialConfig& cfg, std::string* err) {
     to.ReadIntervalTimeout = MAXDWORD;
     to.ReadTotalTimeoutMultiplier = 0;
     to.ReadTotalTimeoutConstant = 0;
-    to.WriteTotalTimeoutMultiplier = 0;
+    to.WriteTotalTimeoutMultiplier = 12000 / dcb.BaudRate + 1; // ms per byte; slow lines need time for long commands
     to.WriteTotalTimeoutConstant = 1000;
     SetCommTimeouts(h, &to);
-    SetupComm(h, 65536, 16384);
 
     handle_ = h;
     return true;
@@ -301,32 +317,39 @@ std::vector<std::uint8_t> apply_line_ending(std::string_view text, EolMode eol) 
 
 bool parse_hex_input(std::string_view hex_str, std::vector<std::uint8_t>& out, std::string* err) {
     out.clear();
-    std::string nibs;
-    nibs.reserve(hex_str.size());
+    // "1 3 0" means three bytes, so each separated group is read on its own.
+    std::string group;
+    auto finish_group = [&]() {
+        if (group.empty()) return true;
+        if (group.size() == 1) group.insert(group.begin(), '0');
+        if (group.size() % 2 != 0) {
+            if (err) *err = "\"" + group + "\" has an odd number of hex digits.";
+            return false;
+        }
+        for (std::size_t i = 0; i < group.size(); i += 2) {
+            out.push_back(static_cast<std::uint8_t>((hex_val(group[i]) << 4) | hex_val(group[i + 1])));
+        }
+        group.clear();
+        return true;
+    };
     for (std::size_t i = 0; i < hex_str.size(); ++i) {
         const char c = hex_str[i];
-        if (std::isspace(static_cast<unsigned char>(c)) || c == ',' || c == '-' || c == ':') continue;
-        if (c == '0' && i + 1 < hex_str.size() && (hex_str[i + 1] == 'x' || hex_str[i + 1] == 'X')) {
-            ++i;
+        const bool prefix = c == '0' && i + 1 < hex_str.size() && (hex_str[i + 1] == 'x' || hex_str[i + 1] == 'X');
+        if (prefix || std::isspace(static_cast<unsigned char>(c)) || c == ',' || c == '-' || c == ':') {
+            if (!finish_group()) return false;
+            if (prefix) ++i;
             continue;
         }
         if (hex_val(c) < 0) {
             if (err) *err = std::string("Invalid hex character: '") + c + "'";
             return false;
         }
-        nibs.push_back(c);
+        group.push_back(c);
     }
-    if (nibs.empty()) {
+    if (!finish_group()) return false;
+    if (out.empty()) {
         if (err) *err = "Enter one or more hex bytes (e.g. 01 03 00 00 00 02).";
         return false;
-    }
-    if ((nibs.size() % 2) != 0) {
-        if (err) *err = "Hex input must have an even number of digits.";
-        return false;
-    }
-    out.reserve(nibs.size() / 2);
-    for (std::size_t i = 0; i < nibs.size(); i += 2) {
-        out.push_back(static_cast<std::uint8_t>((hex_val(nibs[i]) << 4) | hex_val(nibs[i + 1])));
     }
     return true;
 }
@@ -363,8 +386,7 @@ bool export_session_log(const std::filesystem::path& path,
                         const std::vector<SerialChunk>& chunks,
                         bool hex_mode,
                         bool show_timestamps) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
+    std::ostringstream out;
     for (const auto& ch : chunks) {
         const char* tag = (ch.dir == 1) ? "TX" : (ch.dir == 2) ? "SYS" : "RX";
         if (show_timestamps && !ch.timestamp.empty()) {
@@ -378,7 +400,7 @@ bool export_session_log(const std::filesystem::path& path,
             if (ch.bytes.empty() || ch.bytes.back() != '\n') out << '\n';
         }
     }
-    return static_cast<bool>(out);
+    return write_file_atomic(path, out.str());
 }
 
 } // namespace hb::serial

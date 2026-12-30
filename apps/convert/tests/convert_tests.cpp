@@ -230,7 +230,7 @@ int main() {
         const auto d = hb::convert::convert_image(in[1], tmp / "out2", {});
         const auto e = hb::convert::convert_image(in[1], tmp / "out2", {});
         CHECK(d.ok && e.ok && d.dst == e.dst);
-        for (const auto& f : std::filesystem::recursive_directory_iterator(tmp)) CHECK(f.path().extension() != ".part");
+        for (const auto& f : std::filesystem::recursive_directory_iterator(tmp)) CHECK(f.path().extension() != ".hb-part");
 
         // Names outside the Windows code page
         const auto uni = dir / L"Pl\u00e4ne \u65e5\u672c.png";

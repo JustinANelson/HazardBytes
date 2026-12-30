@@ -84,6 +84,9 @@ std::vector<std::uint16_t> parse_port_spec(std::string_view spec,
 
 std::string service_name_for_port(std::uint16_t port);
 
+// Services that answer on UDP, such as BACnet/IP: a TCP probe says nothing about them.
+bool is_udp_service(std::uint16_t port);
+
 bool parse_mac_bytes(std::string_view mac, std::array<std::uint8_t, 6>& out);
 std::string format_mac(const std::uint8_t mac[6]);
 std::string lookup_mac_vendor(std::string_view mac);
@@ -104,7 +107,8 @@ std::vector<PortProbeResult> probe_ports(
     const std::vector<std::uint16_t>& ports,
     int timeout_ms,
     std::atomic<int>& done_count,
-    std::atomic<bool>& cancel);
+    std::atomic<bool>& cancel,
+    std::string* err = nullptr); // set if the host name is unknown
 
 PingSample ping_once(const std::string& host, int seq, int timeout_ms = 1000);
 

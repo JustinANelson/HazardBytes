@@ -138,6 +138,37 @@ int main() {
     }
 #endif
 
+    // 8b. An unknown host is reported instead of looking like "no open ports"
+    {
+        std::atomic<int> done{0};
+        std::atomic<bool> cancel{false};
+        std::string err;
+        CHECK(hb::net::probe_ports("999.1.1.1", {80}, 100, done, cancel, &err).empty());
+        CHECK(!err.empty());
+        CHECK(hb::net::is_udp_service(47808) && !hb::net::is_udp_service(502));
+    }
+
+#ifdef _WIN32
+    // 8c. IPv6 listeners are in the connection list too
+    {
+        SOCKET srv = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in6 addr{};
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr.s6_addr[15] = 1; // ::1
+        if (srv != INVALID_SOCKET && bind(srv, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0) {
+            CHECK(listen(srv, 1) == 0);
+            int len = sizeof(addr);
+            CHECK(getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+            bool found = false;
+            for (const auto& c : hb::net::list_active_connections()) {
+                found |= c.local_addr == "[::1]" && c.local_port == ntohs(addr.sin6_port) && c.state == "LISTEN";
+            }
+            CHECK(found);
+        }
+        if (srv != INVALID_SOCKET) closesocket(srv);
+    }
+#endif
+
     // 9. CSV exports
     {
         const auto tmp = std::filesystem::temp_directory_path() / "hb_net_test_dir";

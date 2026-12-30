@@ -39,9 +39,23 @@ bool starts_with_icase(std::string_view s, std::string_view prefix) {
 // Changed within the last `hours`, or impossible to tell.
 bool too_new(const std::filesystem::path& p, int hours) {
     if (hours <= 0) return false;
+#ifdef _WIN32
+    // Installers give the files they unpack their original, old "modified" date, so the day the file
+    // appeared on this computer counts as well.
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &info)) return true;
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const auto ticks = [](const FILETIME& t) {
+        return static_cast<long long>((static_cast<unsigned long long>(t.dwHighDateTime) << 32) | t.dwLowDateTime);
+    };
+    const long long newest = std::max(ticks(info.ftCreationTime), ticks(info.ftLastWriteTime));
+    return ticks(now) - newest < hours * 36000000000LL; // 100 ns units
+#else
     std::error_code ec;
     const auto changed = std::filesystem::last_write_time(p, ec);
     return ec || std::filesystem::file_time_type::clock::now() - changed < std::chrono::hours(hours);
+#endif
 }
 
 bool dir_exists(const std::filesystem::path& p) {

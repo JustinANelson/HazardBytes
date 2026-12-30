@@ -44,7 +44,7 @@ struct PortPreset {
 constexpr PortPreset kPortPresets[] = {
     {"Common Web & Remote", "21,22,23,53,80,135,139,443,445,3389,5900,8080,8443"},
     {"Dev & Database",      "22,80,443,1433,1883,3000,3306,5000,5173,5432,6379,8000,8080,8443,27017"},
-    {"Network & Print",     "22,23,53,67,68,80,123,161,443,502,515,554,631,9100,47808"},
+    {"Network & Print",     "22,23,53,80,443,502,515,554,631,9100"},
     {"Custom",              ""},
 };
 
@@ -136,6 +136,8 @@ struct NetApp {
     std::mutex port_mutex;
     std::vector<hb::net::PortProbeResult> port_results;
     std::string port_error;
+    std::string port_problem; // from the probe itself; guarded by port_mutex
+    bool port_probed = false;
 
     // Ping Monitor
     char ping_host_buf[128] = "1.1.1.1";
@@ -144,7 +146,26 @@ struct NetApp {
     std::atomic<bool> ping_stop{false};
     std::thread ping_thread;
     std::mutex ping_mutex;
-    std::vector<hb::net::PingSample> ping_samples;
+    std::vector<hb::net::PingSample> ping_samples; // the latest ones, for the graph and the list
+    std::string ping_host;                         // the host the figures belong to
+    struct PingTotals {                            // of the whole run
+        int sent = 0, recv = 0, min_ms = 0, max_ms = 0, last_ms = -1, jitter_count = 0;
+        double sum_ms = 0.0, jitter_sum = 0.0;
+        void add(const hb::net::PingSample& s) {
+            ++sent;
+            if (!s.ok) return;
+            min_ms = recv == 0 ? s.rtt_ms : std::min(min_ms, s.rtt_ms);
+            max_ms = std::max(max_ms, s.rtt_ms);
+            ++recv;
+            sum_ms += s.rtt_ms;
+            if (last_ms >= 0) {
+                jitter_sum += std::abs(s.rtt_ms - last_ms);
+                ++jitter_count;
+            }
+            last_ms = s.rtt_ms;
+        }
+    };
+    PingTotals ping_totals;
     int ping_next_seq = 1;
 
     // Active Connections
@@ -176,6 +197,16 @@ struct NetApp {
     void show_toast(std::string msg, double duration_s = 4.0) {
         toast_msg = std::move(msg);
         toast_until = ImGui::GetTime() + duration_s;
+    }
+
+    // Cables get plugged in while the app is open; keeps the chosen adapter if it is still there.
+    void refresh_adapters() {
+        const std::string current = adapters.empty() ? std::string() : adapters[selected_adapter].ipv4;
+        adapters = hb::net::list_adapters();
+        selected_adapter = 0;
+        for (int i = 0; i < static_cast<int>(adapters.size()); ++i) {
+            if (adapters[i].ipv4 == current) selected_adapter = i;
+        }
     }
 
     void join_threads() {
@@ -248,7 +279,9 @@ struct NetApp {
         {
             std::lock_guard<std::mutex> lock(port_mutex);
             port_results.clear();
+            port_problem.clear();
         }
+        port_probed = true;
         port_total = static_cast<int>(ports.size());
         port_done.store(0);
         port_cancel.store(false);
@@ -256,9 +289,11 @@ struct NetApp {
         const int timeout_ms = kTimeoutChoicesMs[std::clamp(port_timeout_idx, 0, 3)];
 
         port_thread = std::thread([this, host, ports = std::move(ports), timeout_ms]() {
-            auto res = hb::net::probe_ports(host, ports, timeout_ms, port_done, port_cancel);
+            std::string problem;
+            auto res = hb::net::probe_ports(host, ports, timeout_ms, port_done, port_cancel, &problem);
             {
                 std::lock_guard<std::mutex> lock(port_mutex);
+                port_problem = std::move(problem);
                 port_results = std::move(res);
             }
             port_running.store(false);
@@ -271,6 +306,12 @@ struct NetApp {
         if (ping_thread.joinable()) ping_thread.join();
         const std::string host = ping_host_buf;
         if (host.empty()) return;
+        if (host != ping_host) { // never mix the figures of two hosts
+            ping_samples.clear();
+            ping_totals = PingTotals();
+            ping_next_seq = 1;
+            ping_host = host;
+        }
         ping_stop.store(false);
         ping_running.store(true);
         const int interval_ms = kPingIntervalsMs[std::clamp(ping_interval_idx, 0, 2)];
@@ -286,6 +327,7 @@ struct NetApp {
                 {
                     std::lock_guard<std::mutex> lock(ping_mutex);
                     ping_samples.push_back(sample);
+                    ping_totals.add(sample);
                     if (ping_samples.size() > 180) {
                         ping_samples.erase(ping_samples.begin());
                     }
@@ -303,9 +345,7 @@ struct NetApp {
     }
 
     void stop_ping() {
-        ping_stop.store(true);
-        if (ping_thread.joinable()) ping_thread.join();
-        ping_running.store(false);
+        ping_stop.store(true); // the thread ends by itself; waiting here could freeze the window
     }
 
     void start_dns_lookup() {
@@ -390,6 +430,7 @@ struct NetApp {
             }
             ping_samples.push_back(std::move(s));
         }
+        for (const auto& s : ping_samples) ping_totals.add(s);
         ping_next_seq = static_cast<int>(ping_samples.size()) + 1;
 
         connections = {
@@ -598,7 +639,7 @@ int main(int argc, char** argv) {
 
     while (running) {
         const bool busy = app.scan_running.load() || app.port_running.load() ||
-                          app.ping_running.load() || app.dns_running.load();
+                          app.dns_running.load(); // the ping monitor wakes the window for each reply
         const bool has_toast = !app.toast_msg.empty() && ImGui::GetTime() < app.toast_until;
 
         SDL_Event ev;
@@ -712,6 +753,7 @@ int main(int argc, char** argv) {
                     : (app.adapters[app.selected_adapter].name + " - " + app.adapters[app.selected_adapter].ipv4 +
                        "/" + std::to_string(app.adapters[app.selected_adapter].prefix_len));
                 if (ImGui::BeginCombo("##Adapter", adapter_preview.c_str())) {
+                    if (ImGui::IsWindowAppearing() && !demo_verify) app.refresh_adapters();
                     for (int i = 0; i < static_cast<int>(app.adapters.size()); ++i) {
                         const auto& a = app.adapters[i];
                         const std::string label = a.name + " - " + a.ipv4 + "/" + std::to_string(a.prefix_len) +
@@ -920,12 +962,23 @@ int main(int argc, char** argv) {
                 }
 
                 ImGui::Spacing();
-                const float tbl_h = std::max(140.0f, ImGui::GetContentRegionAvail().y - status_h);
                 std::vector<hb::net::PortProbeResult> snapshot;
+                std::string problem;
                 {
                     std::lock_guard<std::mutex> lock(app.port_mutex);
                     snapshot = app.port_results;
+                    problem = app.port_problem;
                 }
+                const bool udp = std::any_of(snapshot.begin(), snapshot.end(),
+                                             [](const auto& r) { return hb::net::is_udp_service(r.port); });
+                if (!problem.empty()) {
+                    ImGui::TextColored(hb::ui::err_fg(app.dark_theme), "%s", problem.c_str());
+                } else if (!p_busy && app.port_probed && app.port_error.empty()) {
+                    const auto open = std::count_if(snapshot.begin(), snapshot.end(), [](const auto& r) { return r.open; });
+                    ImGui::TextDisabled("%d of %d ports open.%s", static_cast<int>(open), static_cast<int>(snapshot.size()),
+                                        udp ? " Only TCP is checked: BACnet, SNMP, DHCP and NTP use UDP." : "");
+                }
+                const float tbl_h = std::max(140.0f, ImGui::GetContentRegionAvail().y - status_h);
 
                 if (ImGui::BeginTable("PortTable", 4,
                                       ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
@@ -951,7 +1004,7 @@ int main(int argc, char** argv) {
                         else ImGui::TextDisabled("-");
 
                         ImGui::TableSetColumnIndex(2);
-                        hb::ui::draw_badge(pr.open ? "OPEN" : "CLOSED",
+                        hb::ui::draw_badge(pr.open ? "OPEN" : hb::net::is_udp_service(pr.port) ? "UDP ONLY" : "CLOSED",
                                            pr.open ? hb::ui::ok_fg(app.dark_theme) : hb::ui::muted_fg(app.dark_theme),
                                            app.dark_theme);
 
@@ -991,41 +1044,33 @@ int main(int argc, char** argv) {
                     if (ImGui::Button("Start", ImVec2(82.0f, 0.0f))) app.start_ping();
                     ImGui::PopStyleColor();
                 } else {
-                    if (ImGui::Button("Stop", ImVec2(82.0f, 0.0f))) app.stop_ping();
+                    const bool stopping = app.ping_stop.load();
+                    ImGui::BeginDisabled(stopping);
+                    if (ImGui::Button(stopping ? "Stopping" : "Stop", ImVec2(82.0f, 0.0f))) app.stop_ping();
+                    ImGui::EndDisabled();
                 }
 
                 hb::ui::same_line_wrap(74.0f, 6.0f);
                 if (ImGui::Button("Clear")) {
                     std::lock_guard<std::mutex> lock(app.ping_mutex);
                     app.ping_samples.clear();
+                    app.ping_totals = NetApp::PingTotals();
                     app.ping_next_seq = 1;
                 }
 
                 std::vector<hb::net::PingSample> samples;
+                NetApp::PingTotals totals;
                 {
                     std::lock_guard<std::mutex> lock(app.ping_mutex);
                     samples = app.ping_samples;
+                    totals = app.ping_totals;
                 }
 
-                int sent = static_cast<int>(samples.size());
-                int recv = 0, min_r = 999999, max_r = 0;
-                double sum_r = 0.0, jitter_sum = 0.0;
-                int prev_r = -1, jitter_cnt = 0;
-                for (const auto& s : samples) {
-                    if (!s.ok) continue;
-                    ++recv;
-                    min_r = std::min(min_r, s.rtt_ms);
-                    max_r = std::max(max_r, s.rtt_ms);
-                    sum_r += s.rtt_ms;
-                    if (prev_r >= 0) {
-                        jitter_sum += std::abs(s.rtt_ms - prev_r);
-                        ++jitter_cnt;
-                    }
-                    prev_r = s.rtt_ms;
-                }
+                const int sent = totals.sent, recv = totals.recv, min_r = totals.min_ms, max_r = totals.max_ms;
+                const int jitter_cnt = totals.jitter_count;
                 const double loss_pct = (sent > 0) ? (100.0 * (sent - recv) / static_cast<double>(sent)) : 0.0;
-                const double avg_r = (recv > 0) ? (sum_r / static_cast<double>(recv)) : 0.0;
-                const double jitter = (jitter_cnt > 0) ? (jitter_sum / static_cast<double>(jitter_cnt)) : 0.0;
+                const double avg_r = (recv > 0) ? (totals.sum_ms / static_cast<double>(recv)) : 0.0;
+                const double jitter = (jitter_cnt > 0) ? (totals.jitter_sum / static_cast<double>(jitter_cnt)) : 0.0;
 
                 ImGui::Spacing();
                 if (ImGui::BeginTable("PingKpis", 7, ImGuiTableFlags_SizingStretchSame)) {
@@ -1340,12 +1385,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    app.join_threads();
     if (screenshot_path.empty()) {
         prefs.set_bool("dark_theme", app.dark_theme);
         hb::ui::save_window(window, prefs);
         prefs.save(prefs_path);
     }
+    SDL_HideWindow(window); // a lookup that is still running can take seconds to end
+    app.join_threads();
 
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();

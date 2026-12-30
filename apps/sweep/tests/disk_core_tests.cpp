@@ -18,6 +18,13 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
         if (!(cond)) {                                                                   \
@@ -321,7 +328,20 @@ int main() {
             { std::ofstream out(old_file); out << "old"; }
             { std::ofstream out(new_file); out << "in use"; }
             { std::ofstream out(age_dir / L"odd\xD800.tmp"); out << "x"; } // not valid Unicode
-            std::filesystem::last_write_time(old_file, std::filesystem::file_time_type::clock::now() - std::chrono::hours(48), snap_ec);
+            // An installer unpacks files with their original, old date; they still arrived just now.
+            const auto unpacked = age_dir / "installer" / "unpacked.dll";
+            { std::ofstream out(unpacked); out << "in use"; }
+            for (const auto& f : {old_file, unpacked}) {
+                std::filesystem::last_write_time(f, std::filesystem::file_time_type::clock::now() - std::chrono::hours(48), snap_ec);
+            }
+            {
+                HANDLE h = CreateFileW(old_file.c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                CHECK(h != INVALID_HANDLE_VALUE);
+                WIN32_FILE_ATTRIBUTE_DATA info{};
+                CHECK(GetFileAttributesExW(old_file.c_str(), GetFileExInfoStandard, &info));
+                CHECK(SetFileTime(h, &info.ftLastWriteTime, nullptr, nullptr));
+                CloseHandle(h);
+            }
             hb::disk::CleanupTarget t{};
             t.paths = {age_dir};
             t.min_age_hours = 24;
@@ -331,6 +351,7 @@ int main() {
             CHECK(l[0].file_count == 1);
             CHECK(hb::disk::clean_target(t).files_removed == 1);
             CHECK(!std::filesystem::exists(old_file, snap_ec) && std::filesystem::exists(new_file, snap_ec));
+            CHECK(std::filesystem::exists(unpacked, snap_ec));
             std::filesystem::remove_all(age_dir, snap_ec);
 
             CHECK(hb::disk::looks_like_temp_folder("C:\\Users\\me\\AppData\\Local\\Temp"));

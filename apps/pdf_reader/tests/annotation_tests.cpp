@@ -516,6 +516,6 @@ int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesy
 
     // A save that cannot be written reports failure.
     CHECK(!doc.save_copy(tmp / "no_such_dir" / "x.pdf", ms, &err));
-    CHECK(!std::filesystem::exists(tmp / "annots.pdf.part"));
+    CHECK(!std::filesystem::exists(tmp / "annots.pdf.hb-part"));
     return 0;
 }

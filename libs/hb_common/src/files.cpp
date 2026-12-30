@@ -43,7 +43,7 @@ std::filesystem::path env_path(const char* name) {
 
 bool write_file_atomic(const std::filesystem::path& path, std::string_view bytes, std::string* error_out) {
     std::filesystem::path part = path;
-    part += ".part";
+    part += ".hb-part"; // not ".part": browsers use that for downloads
     std::error_code ec;
     {
         std::ofstream out(part, std::ios::binary | std::ios::trunc);
@@ -56,6 +56,13 @@ bool write_file_atomic(const std::filesystem::path& path, std::string_view bytes
             return false;
         }
     }
+#ifdef _WIN32
+    // On the disk before it takes the old file's place, or a power cut could leave an empty file.
+    if (HANDLE h = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr); h != INVALID_HANDLE_VALUE) {
+        FlushFileBuffers(h);
+        CloseHandle(h);
+    }
+#endif
     std::filesystem::rename(part, path, ec);
     if (!ec) return true;
     const std::string reason = ec.message();

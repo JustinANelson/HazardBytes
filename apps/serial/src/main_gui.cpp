@@ -84,17 +84,41 @@ std::vector<MacroEntry> default_macros() {
     };
 }
 
-std::string serialize_macros(const std::vector<MacroEntry>& macros) {
+// ';' and '|' separate the saved macros, so inside one they are written as %3B and %7C.
+std::string escape_macro(const std::string& s) {
     std::string out;
-    for (const auto& m : macros) {
-        if (!out.empty()) out.push_back(';');
-        out += m.label + "|" + (m.is_hex ? "H" : "A") + "|" + m.payload;
+    for (const char c : s) {
+        if (c == ';') out += "%3B";
+        else if (c == '|') out += "%7C";
+        else if (c == '%') out += "%25";
+        else out.push_back(c);
     }
     return out;
 }
 
+std::string unescape_macro(const std::string& s) {
+    std::string out;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const std::string code = s.substr(i, 3);
+        const char c = code == "%3B" ? ';' : code == "%7C" ? '|' : code == "%25" ? '%' : '\0';
+        out.push_back(c != '\0' ? c : s[i]);
+        if (c != '\0') i += 2;
+    }
+    return out;
+}
+
+std::string serialize_macros(const std::vector<MacroEntry>& macros) {
+    std::string out;
+    for (const auto& m : macros) {
+        if (!out.empty()) out.push_back(';');
+        out += escape_macro(m.label) + "|" + (m.is_hex ? "H" : "A") + "|" + escape_macro(m.payload);
+    }
+    return out.empty() ? "none" : out; // all deleted: do not bring the examples back
+}
+
 std::vector<MacroEntry> parse_macros(const std::string& raw) {
     if (raw.empty()) return default_macros();
+    if (raw == "none") return {};
     std::vector<MacroEntry> out;
     std::istringstream iss(raw);
     std::string item;
@@ -104,9 +128,9 @@ std::vector<MacroEntry> parse_macros(const std::string& raw) {
         const auto p2 = item.find('|', p1 + 1);
         if (p2 == std::string::npos) continue;
         MacroEntry m;
-        m.label = item.substr(0, p1);
+        m.label = unescape_macro(item.substr(0, p1));
         m.is_hex = (item.substr(p1 + 1, p2 - p1 - 1) == "H");
-        m.payload = item.substr(p2 + 1);
+        m.payload = unescape_macro(item.substr(p2 + 1));
         if (!m.label.empty()) out.push_back(std::move(m));
     }
     return out.empty() ? default_macros() : out;
@@ -150,6 +174,7 @@ struct SerialApp {
     std::chrono::steady_clock::time_point last_retry = std::chrono::steady_clock::now();
 
     hb::serial::SerialPort serial;
+    std::string connect_port; // the port in use; reconnecting must never pick another device
     int view_mode = 0; // 0=ASCII, 1=HEX, 2=Split
     bool show_timestamps = true;
     bool auto_scroll = true;
@@ -164,6 +189,7 @@ struct SerialApp {
     int eol_idx = 3; // CRLF
     std::vector<std::string> history;
     int history_pos = -1;
+    bool refocus_input = false;
 
     std::vector<MacroEntry> macros;
     char new_macro_label[64]{};
@@ -178,19 +204,59 @@ struct SerialApp {
         toast_until = ImGui::GetTime() + secs;
     }
 
+    // The console shows the latest entries; the saved log has them all, up to a generous limit.
+    static constexpr std::size_t kShownChunks = 2000;
+    static constexpr std::size_t kMaxChunks = 400000;
+    static constexpr std::size_t kMaxLogBytes = std::size_t{64} << 20;
+    std::size_t log_bytes = 0;
+    bool log_trimmed = false;
+
+    void add_chunk(hb::serial::SerialChunk ch) {
+        log_bytes += ch.bytes.size();
+        chunks.push_back(std::move(ch));
+        if (chunks.size() > kMaxChunks || log_bytes > kMaxLogBytes) {
+            const auto cut = chunks.begin() + static_cast<std::ptrdiff_t>(chunks.size() / 10 + 1);
+            for (auto it = chunks.begin(); it != cut; ++it) log_bytes -= it->bytes.size();
+            chunks.erase(chunks.begin(), cut);
+            log_trimmed = true;
+        }
+        if (auto_scroll) scroll_bottom = true;
+    }
+
+    void clear_log() {
+        chunks.clear();
+        log_bytes = 0;
+        log_trimmed = false;
+        rx_bytes = 0;
+        tx_bytes = 0;
+    }
+
+    // Lists the ports again and keeps the chosen one chosen, wherever it is in the new list.
+    void refresh_ports() {
+        std::string current = connect_port;
+        if (current.empty() && port_idx >= 0 && port_idx < static_cast<int>(ports.size())) {
+            current = ports[static_cast<std::size_t>(port_idx)].port;
+        }
+        ports = hb::serial::list_serial_ports();
+        port_idx = 0;
+        for (std::size_t i = 0; i < ports.size(); ++i) {
+            if (ports[i].port == current) port_idx = static_cast<int>(i);
+        }
+    }
+
     void push_sys(const std::string& msg, const std::string& ts = {}) {
         hb::serial::SerialChunk ch;
         ch.dir = 2;
         ch.timestamp = ts.empty() ? now_timestamp() : ts;
         ch.bytes.assign(msg.begin(), msg.end());
-        chunks.push_back(std::move(ch));
-        if (chunks.size() > 2000) chunks.erase(chunks.begin());
-        if (auto_scroll) scroll_bottom = true;
+        add_chunk(std::move(ch));
     }
 
     hb::serial::SerialConfig current_cfg() const {
         hb::serial::SerialConfig c;
-        if (!ports.empty() && port_idx >= 0 && port_idx < static_cast<int>(ports.size())) {
+        if (!connect_port.empty()) {
+            c.port = connect_port;
+        } else if (!ports.empty() && port_idx >= 0 && port_idx < static_cast<int>(ports.size())) {
             c.port = ports[static_cast<std::size_t>(port_idx)].port;
         }
         c.baud = kBaudRates[std::clamp(baud_idx, 0, static_cast<int>(std::size(kBaudRates)) - 1)];
@@ -203,7 +269,7 @@ struct SerialApp {
     }
 
     bool do_connect(bool is_retry = false) {
-        if (ports.empty()) {
+        if (ports.empty() && connect_port.empty()) {
             if (!is_retry) show_toast("No COM ports detected.");
             return false;
         }
@@ -220,20 +286,22 @@ struct SerialApp {
 
     void do_disconnect() {
         want_connected = false;
+        connect_port.clear();
         if (serial.is_open()) {
             serial.close();
             push_sys("[DISCONNECTED]");
         }
     }
 
-    void send_payload(std::string_view text, bool as_hex, hb::serial::EolMode eol) {
-        if (text.empty()) return;
+    // Returns false if nothing was sent, so that the typed text can stay.
+    bool send_payload(std::string_view text, bool as_hex, hb::serial::EolMode eol) {
+        if (text.empty() && (as_hex || eol == hb::serial::EolMode::None)) return false;
         std::vector<std::uint8_t> bytes;
         if (as_hex) {
             std::string err;
             if (!hb::serial::parse_hex_input(text, bytes, &err)) {
                 show_toast(err);
-                return;
+                return false;
             }
         } else {
             bytes = hb::serial::apply_line_ending(text, eol);
@@ -242,13 +310,13 @@ struct SerialApp {
         if (!demo_mode) {
             if (!serial.is_open()) {
                 show_toast("Not connected to a serial port.");
-                return;
+                return false;
             }
             std::string err;
             const int w = serial.write_bytes(bytes.data(), bytes.size(), &err);
             if (w < 0) {
                 show_toast(err);
-                return;
+                return false;
             }
             if (static_cast<std::size_t>(w) < bytes.size()) { // e.g. the other side holds the line
                 push_sys("[SENT ONLY " + std::to_string(w) + " OF " + std::to_string(bytes.size()) + " BYTES]");
@@ -260,9 +328,8 @@ struct SerialApp {
         ch.dir = 1;
         ch.timestamp = now_timestamp();
         ch.bytes = std::move(bytes);
-        chunks.push_back(std::move(ch));
-        if (chunks.size() > 2000) chunks.erase(chunks.begin());
-        if (auto_scroll) scroll_bottom = true;
+        add_chunk(std::move(ch));
+        return true;
     }
 
     void populate_demo() {
@@ -298,6 +365,18 @@ struct SerialApp {
         push(0, "17:24:15.145", "wlan0  UP  192.168.1.112/24  gw=192.168.1.1  mac=A4:CF:12:88:C1:47");
     }
 };
+
+// Up and Down in the command line. The text box owns its text while it has the focus, so the
+// change has to go through it.
+int recall_history(ImGuiInputTextCallbackData* data) {
+    auto& app = *static_cast<SerialApp*>(data->UserData);
+    const int count = static_cast<int>(app.history.size());
+    if (count == 0) return 0;
+    app.history_pos = std::clamp(app.history_pos + (data->EventKey == ImGuiKey_UpArrow ? 1 : -1), -1, count - 1);
+    data->DeleteChars(0, data->BufTextLen);
+    if (app.history_pos >= 0) data->InsertChars(0, app.history[static_cast<std::size_t>(count - 1 - app.history_pos)].c_str());
+    return 0;
+}
 
 } // namespace
 
@@ -387,9 +466,7 @@ int main(int argc, char** argv) {
                     const bool ctrl = (ev.key.mod & SDL_KMOD_CTRL) != 0;
                     if (ev.key.key == SDLK_F1) app.show_shortcuts = !app.show_shortcuts;
                     else if (ctrl && ev.key.key == SDLK_L) {
-                        app.chunks.clear();
-                        app.rx_bytes = 0;
-                        app.tx_bytes = 0;
+                        app.clear_log();
                     }
                 }
                 needs_redraw = true;
@@ -401,7 +478,7 @@ int main(int argc, char** argv) {
         // Live serial read & auto-reconnect
         if (!app.demo_mode) {
             if (app.serial.is_open()) {
-                std::uint8_t buf[1024];
+                static std::uint8_t buf[65536]; // one read per frame, so take all that a fast line has sent
                 bool disc = false;
                 const int n = app.serial.read_bytes(buf, sizeof(buf), &disc);
                 if (n > 0) {
@@ -410,12 +487,14 @@ int main(int argc, char** argv) {
                     ch.dir = 0;
                     ch.timestamp = now_timestamp();
                     ch.bytes.assign(buf, buf + n);
-                    app.chunks.push_back(std::move(ch));
-                    if (app.chunks.size() > 2000) app.chunks.erase(app.chunks.begin());
-                    if (app.auto_scroll) app.scroll_bottom = true;
+                    app.add_chunk(std::move(ch));
                     needs_redraw = true;
                 } else if (disc || n < 0) {
                     app.serial.close();
+                    if (!app.auto_reconnect) {
+                        app.want_connected = false;
+                        app.connect_port.clear();
+                    }
                     app.push_sys(app.auto_reconnect
                                      ? "[LINK LOST] Waiting to auto-reconnect..."
                                      : "[LINK LOST] Port disconnected.");
@@ -426,7 +505,7 @@ int main(int argc, char** argv) {
                 const auto now = std::chrono::steady_clock::now();
                 if (std::chrono::duration_cast<std::chrono::milliseconds>(now - app.last_retry).count() >= 1000) {
                     app.last_retry = now;
-                    app.ports = hb::serial::list_serial_ports();
+                    app.refresh_ports();
                     if (app.do_connect(true)) needs_redraw = true;
                 }
             }
@@ -478,8 +557,11 @@ int main(int argc, char** argv) {
         const bool is_connected = app.demo_mode ? app.demo_connected : app.serial.is_open();
 
         // Connection bar
+        ImGui::BeginDisabled(!app.connect_port.empty()); // disconnect first to choose another port
         ImGui::SetNextItemWidth(250.0f);
-        const std::string port_prev = app.ports.empty()
+        const std::string port_prev = !app.connect_port.empty() && !is_connected
+                                          ? app.connect_port + " (waiting)"
+                                      : app.ports.empty()
                                           ? std::string("No COM ports detected")
                                           : app.ports[static_cast<std::size_t>(std::clamp(app.port_idx, 0, static_cast<int>(app.ports.size()) - 1))].friendly_name;
         if (ImGui::BeginCombo("##ComPort", port_prev.c_str())) {
@@ -491,26 +573,35 @@ int main(int argc, char** argv) {
             ImGui::EndCombo();
         }
         ImGui::SameLine(0.0f, 4.0f);
-        if (ImGui::Button("Refresh")) app.ports = hb::serial::list_serial_ports();
+        if (ImGui::Button("Refresh") && !app.demo_mode) app.refresh_ports();
+        ImGui::EndDisabled();
 
         hb::ui::same_line_wrap(95.0f, 6.0f);
         ImGui::SetNextItemWidth(88.0f);
-        ImGui::Combo("##Baud", &app.baud_idx, kBaudLabels, static_cast<int>(std::size(kBaudLabels)));
+        bool line_changed = ImGui::Combo("##Baud", &app.baud_idx, kBaudLabels, static_cast<int>(std::size(kBaudLabels)));
 
         hb::ui::same_line_wrap(74.0f, 6.0f);
         ImGui::SetNextItemWidth(66.0f);
-        ImGui::Combo("##Frame", &app.frame_idx, kFrameLabels, static_cast<int>(std::size(kFrameLabels)));
+        line_changed |= ImGui::Combo("##Frame", &app.frame_idx, kFrameLabels, static_cast<int>(std::size(kFrameLabels)));
+        if (line_changed && app.serial.is_open()) { // use the new speed right away, not at the next connect
+            app.serial.close();
+            app.do_connect(false);
+        }
 
         hb::ui::same_line_wrap(135.0f, 8.0f);
         ImGui::Checkbox("Auto-Reconnect", &app.auto_reconnect);
 
         hb::ui::same_line_wrap(100.0f, 6.0f);
-        if (!is_connected) {
+        if (!is_connected && !app.connect_port.empty()) {
+            if (ImGui::Button("Stop", ImVec2(92.0f, 0.0f))) app.do_disconnect();
+        } else if (!is_connected) {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(hb::ui::kHazardAmber.x, hb::ui::kHazardAmber.y,
                                                           hb::ui::kHazardAmber.z, app.dark_theme ? 0.28f : 0.24f));
             if (ImGui::Button("Connect", ImVec2(92.0f, 0.0f))) {
-                app.want_connected = true;
-                app.do_connect(false);
+                if (app.do_connect(false)) {
+                    app.want_connected = true;
+                    app.connect_port = app.current_cfg().port;
+                }
             }
             ImGui::PopStyleColor();
         } else {
@@ -550,9 +641,7 @@ int main(int argc, char** argv) {
         }
         ImGui::SameLine(0.0f, 6.0f);
         if (hb::ui::compact_button("Clear")) {
-            app.chunks.clear();
-            app.rx_bytes = 0;
-            app.tx_bytes = 0;
+            app.clear_log();
         }
         ImGui::SameLine(0.0f, 16.0f);
         ImGui::TextDisabled("RX: %llu B   TX: %llu B",
@@ -571,7 +660,13 @@ int main(int argc, char** argv) {
         ImGui::BeginChild("SerialConsole", ImVec2(console_w, body_h - send_h - 6.0f), true,
                           ImGuiWindowFlags_HorizontalScrollbar);
         if (f.mono) ImGui::PushFont(f.mono);
-        for (const auto& ch : app.chunks) {
+        const std::size_t first_shown = app.chunks.size() > SerialApp::kShownChunks ? app.chunks.size() - SerialApp::kShownChunks : 0;
+        if (first_shown > 0) {
+            ImGui::TextDisabled("%zu earlier entries are not shown; Save Log has them.%s", first_shown,
+                                app.log_trimmed ? " The very oldest were dropped." : "");
+        }
+        for (std::size_t ci = first_shown; ci < app.chunks.size(); ++ci) {
+            const auto& ch = app.chunks[ci];
             const ImVec4 col = (ch.dir == 1) ? hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme)
                              : (ch.dir == 2) ? hb::ui::ok_fg(app.dark_theme)
                                              : ImGui::GetStyleColorVec4(ImGuiCol_Text);
@@ -604,23 +699,14 @@ int main(int argc, char** argv) {
         // Bottom send bar
         ImGui::BeginChild("SendBar", ImVec2(console_w, send_h), false);
         ImGui::SetNextItemWidth(console_w - 250.0f);
+        if (app.refocus_input) {
+            ImGui::SetKeyboardFocusHere();
+            app.refocus_input = false;
+        }
         const bool enter = ImGui::InputTextWithHint("##SendInput", app.send_hex ? "01 03 00 00 00 02" : "Type command...",
                                                     app.send_buf, sizeof(app.send_buf),
-                                                    ImGuiInputTextFlags_EnterReturnsTrue);
-        if (ImGui::IsItemFocused() && !app.history.empty()) {
-            if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
-                app.history_pos = std::min(app.history_pos + 1, static_cast<int>(app.history.size()) - 1);
-                const std::string& h = app.history[app.history.size() - 1 - static_cast<std::size_t>(app.history_pos)];
-                std::strncpy(app.send_buf, h.c_str(), sizeof(app.send_buf) - 1);
-            } else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
-                app.history_pos = std::max(app.history_pos - 1, -1);
-                if (app.history_pos < 0) app.send_buf[0] = '\0';
-                else {
-                    const std::string& h = app.history[app.history.size() - 1 - static_cast<std::size_t>(app.history_pos)];
-                    std::strncpy(app.send_buf, h.c_str(), sizeof(app.send_buf) - 1);
-                }
-            }
-        }
+                                                    ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory,
+                                                    recall_history, &app);
         ImGui::SameLine(0.0f, 6.0f);
         ImGui::Checkbox("HEX", &app.send_hex);
         ImGui::SameLine(0.0f, 6.0f);
@@ -628,12 +714,12 @@ int main(int argc, char** argv) {
         ImGui::Combo("##Eol", &app.eol_idx, kEolLabels, static_cast<int>(std::size(kEolLabels)));
         ImGui::SameLine(0.0f, 6.0f);
         if (ImGui::Button("Send", ImVec2(76.0f, 0.0f)) || enter) {
-            if (app.send_buf[0] != '\0') {
-                app.history.emplace_back(app.send_buf);
+            if (app.send_payload(app.send_buf, app.send_hex, static_cast<hb::serial::EolMode>(app.eol_idx))) {
+                if (app.send_buf[0] != '\0') app.history.emplace_back(app.send_buf);
                 app.history_pos = -1;
-                app.send_payload(app.send_buf, app.send_hex, static_cast<hb::serial::EolMode>(app.eol_idx));
                 app.send_buf[0] = '\0';
             }
+            app.refocus_input = true;
         }
         ImGui::EndChild();
         ImGui::EndGroup();
@@ -662,7 +748,14 @@ int main(int argc, char** argv) {
             if (hb::ui::compact_button("x")) del_idx = i;
             ImGui::PopID();
         }
-        if (del_idx >= 0) app.macros.erase(app.macros.begin() + del_idx);
+        auto save_macros = [&]() { // right away, not only when the app is closed
+            prefs.set_string("macros", serialize_macros(app.macros));
+            if (!app.demo_mode && !prefs.save(prefs_path)) app.show_toast("The macros could not be saved.");
+        };
+        if (del_idx >= 0) {
+            app.macros.erase(app.macros.begin() + del_idx);
+            save_macros();
+        }
 
         ImGui::Spacing();
         ImGui::Separator();
@@ -675,6 +768,7 @@ int main(int argc, char** argv) {
         if (ImGui::Button("+ Add Macro", ImVec2(-1.0f, 0.0f))) {
             if (app.new_macro_label[0] && app.new_macro_payload[0]) {
                 app.macros.push_back({app.new_macro_label, app.new_macro_payload, app.new_macro_hex});
+                save_macros();
                 app.new_macro_label[0] = '\0';
                 app.new_macro_payload[0] = '\0';
             }

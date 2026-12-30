@@ -1,4 +1,5 @@
 #include "hb/net/net.hpp"
+#include "hb/files.hpp"
 
 #include <algorithm>
 #include <array>
@@ -7,7 +8,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -319,8 +319,31 @@ std::unordered_map<std::uint32_t, std::string> snapshot_process_names() {
     return map;
 }
 
-bool resolve_host_ipv4(const std::string& host, std::uint32_t& ip_net_order, std::string* err) {
+// Reads one of the Windows connection tables; it can grow between asking for the size and reading it.
+template <typename Fn>
+std::vector<std::uint8_t> read_table(Fn&& get) {
+    ULONG size = 0;
+    get(nullptr, &size);
+    for (int attempt = 0; attempt < 5 && size > 0; ++attempt) {
+        size += 4096;
+        std::vector<std::uint8_t> buf(size);
+        const DWORD rc = get(buf.data(), &size);
+        if (rc == NO_ERROR) return buf;
+        if (rc != ERROR_INSUFFICIENT_BUFFER) break;
+    }
+    return {};
+}
+
+std::string format_ipv6(const UCHAR (&addr)[16]) {
+    char text[INET6_ADDRSTRLEN]{};
+    in6_addr a{};
+    std::memcpy(&a, addr, sizeof(a));
+    return inet_ntop(AF_INET6, &a, text, sizeof(text)) != nullptr ? "[" + std::string(text) + "]" : std::string();
+}
+
+bool resolve_host_ipv4(const std::string& name, std::uint32_t& ip_net_order, std::string* err) {
     ensure_winsock();
+    const std::string host = trim(name);
     std::uint32_t host_u32 = 0;
     if (parse_ipv4(host, host_u32)) {
         ip_net_order = htonl(host_u32);
@@ -534,6 +557,10 @@ std::vector<std::uint16_t> parse_port_spec(std::string_view spec,
     return std::vector<std::uint16_t>(unique.begin(), unique.end());
 }
 
+bool is_udp_service(std::uint16_t port) {
+    return port == 67 || port == 68 || port == 123 || port == 137 || port == 161 || port == 47808;
+}
+
 std::string service_name_for_port(std::uint16_t port) {
     switch (port) {
         case 20:    return "FTP-Data";
@@ -676,8 +703,7 @@ std::vector<AdapterInfo> list_adapters() {
                                  desc_low.find("docker") != std::string::npos ||
                                  desc_low.find("loopback") != std::string::npos;
             info.is_lan = is_rfc1918(ip_h) && !is_apipa(ip_h) && !is_virt;
-            out.push_back(std::move(info));
-            break;
+            out.push_back(std::move(info)); // an adapter can have several addresses
         }
     }
 
@@ -799,14 +825,15 @@ std::vector<PortProbeResult> probe_ports(
     const std::vector<std::uint16_t>& ports,
     int timeout_ms,
     std::atomic<int>& done_count,
-    std::atomic<bool>& cancel) {
+    std::atomic<bool>& cancel,
+    std::string* err) {
     done_count.store(0);
     std::vector<PortProbeResult> results;
     if (ports.empty()) return results;
 
 #ifdef _WIN32
     std::uint32_t ip_net = 0;
-    if (!resolve_host_ipv4(host, ip_net, nullptr)) {
+    if (!resolve_host_ipv4(host, ip_net, err)) {
         done_count.store(static_cast<int>(ports.size()));
         return results;
     }
@@ -948,55 +975,55 @@ std::vector<ActiveConnection> list_active_connections() {
         return (it != proc_names.end()) ? it->second : "";
     };
 
-    // TCP IPv4 table
-    {
-        ULONG sz = 0;
-        GetExtendedTcpTable(nullptr, &sz, TRUE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-        if (sz > 0) {
-            std::vector<std::uint8_t> buf(sz);
-            if (GetExtendedTcpTable(buf.data(), &sz, TRUE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
-                const auto* tbl = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
-                for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
-                    const auto& row = tbl->table[i];
-                    ActiveConnection c;
-                    c.proto = "TCP";
-                    c.local_addr = format_ipv4(ntohl(row.dwLocalAddr));
-                    c.local_port = ntohs(static_cast<u_short>(row.dwLocalPort & 0xFFFFu));
-                    c.remote_addr = format_ipv4(ntohl(row.dwRemoteAddr));
-                    c.remote_port = (row.dwState == MIB_TCP_STATE_LISTEN)
-                                        ? 0
-                                        : ntohs(static_cast<u_short>(row.dwRemotePort & 0xFFFFu));
-                    c.state = tcp_state_name(row.dwState);
-                    c.pid = row.dwOwningPid;
-                    c.process_name = name_for_pid(c.pid);
-                    out.push_back(std::move(c));
-                }
-            }
+    auto add = [&](const char* proto, std::string local, DWORD local_port, std::string remote, DWORD remote_port,
+                   const char* state, DWORD pid) {
+        ActiveConnection c;
+        c.proto = proto;
+        c.local_addr = std::move(local);
+        c.local_port = ntohs(static_cast<u_short>(local_port & 0xFFFFu));
+        c.remote_addr = std::move(remote);
+        c.remote_port = ntohs(static_cast<u_short>(remote_port & 0xFFFFu));
+        c.state = state;
+        c.pid = pid;
+        c.process_name = name_for_pid(pid);
+        out.push_back(std::move(c));
+    };
+    auto tcp = [](ULONG family) {
+        return read_table([family](void* p, ULONG* n) { return GetExtendedTcpTable(p, n, TRUE, family, TCP_TABLE_OWNER_PID_ALL, 0); });
+    };
+    auto udp = [](ULONG family) {
+        return read_table([family](void* p, ULONG* n) { return GetExtendedUdpTable(p, n, TRUE, family, UDP_TABLE_OWNER_PID, 0); });
+    };
+    auto remote_port = [](DWORD state, DWORD port) { return state == MIB_TCP_STATE_LISTEN ? 0 : port; };
+
+    if (const auto buf = tcp(AF_INET); !buf.empty()) {
+        const auto* t = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < t->dwNumEntries; ++i) {
+            const auto& r = t->table[i];
+            add("TCP", format_ipv4(ntohl(r.dwLocalAddr)), r.dwLocalPort, format_ipv4(ntohl(r.dwRemoteAddr)),
+                remote_port(r.dwState, r.dwRemotePort), tcp_state_name(r.dwState), r.dwOwningPid);
         }
     }
-
-    // UDP IPv4 table
-    {
-        ULONG sz = 0;
-        GetExtendedUdpTable(nullptr, &sz, TRUE, AF_INET, UDP_TABLE_OWNER_PID, 0);
-        if (sz > 0) {
-            std::vector<std::uint8_t> buf(sz);
-            if (GetExtendedUdpTable(buf.data(), &sz, TRUE, AF_INET, UDP_TABLE_OWNER_PID, 0) == NO_ERROR) {
-                const auto* tbl = reinterpret_cast<const MIB_UDPTABLE_OWNER_PID*>(buf.data());
-                for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
-                    const auto& row = tbl->table[i];
-                    ActiveConnection c;
-                    c.proto = "UDP";
-                    c.local_addr = format_ipv4(ntohl(row.dwLocalAddr));
-                    c.local_port = ntohs(static_cast<u_short>(row.dwLocalPort & 0xFFFFu));
-                    c.remote_addr = "*";
-                    c.remote_port = 0;
-                    c.state = "LISTEN";
-                    c.pid = row.dwOwningPid;
-                    c.process_name = name_for_pid(c.pid);
-                    out.push_back(std::move(c));
-                }
-            }
+    if (const auto buf = tcp(AF_INET6); !buf.empty()) {
+        const auto* t = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < t->dwNumEntries; ++i) {
+            const auto& r = t->table[i];
+            add("TCP", format_ipv6(r.ucLocalAddr), r.dwLocalPort, format_ipv6(r.ucRemoteAddr),
+                remote_port(r.dwState, r.dwRemotePort), tcp_state_name(r.dwState), r.dwOwningPid);
+        }
+    }
+    if (const auto buf = udp(AF_INET); !buf.empty()) {
+        const auto* t = reinterpret_cast<const MIB_UDPTABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < t->dwNumEntries; ++i) {
+            const auto& r = t->table[i];
+            add("UDP", format_ipv4(ntohl(r.dwLocalAddr)), r.dwLocalPort, "*", 0, "LISTEN", r.dwOwningPid);
+        }
+    }
+    if (const auto buf = udp(AF_INET6); !buf.empty()) {
+        const auto* t = reinterpret_cast<const MIB_UDP6TABLE_OWNER_PID*>(buf.data());
+        for (DWORD i = 0; i < t->dwNumEntries; ++i) {
+            const auto& r = t->table[i];
+            add("UDP", format_ipv6(r.ucLocalAddr), r.dwLocalPort, "*", 0, "LISTEN", r.dwOwningPid);
         }
     }
 #endif
@@ -1081,28 +1108,46 @@ bool send_wake_on_lan(std::string_view mac,
         if (err) *err = "Invalid broadcast IPv4 address.";
         return false;
     }
-    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock == INVALID_SOCKET) {
-        if (err) *err = "Failed to create UDP socket.";
-        return false;
-    }
-    BOOL yes = TRUE;
-    setsockopt(sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&yes), sizeof(yes));
-
     sockaddr_in dst{};
     dst.sin_family = AF_INET;
     dst.sin_addr.s_addr = htonl(ip_h);
     dst.sin_port = htons(port);
 
-    const int sent = sendto(sock, reinterpret_cast<const char*>(pkt.data()),
-                            static_cast<int>(pkt.size()), 0,
-                            reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
-    closesocket(sock);
-    if (sent != static_cast<int>(pkt.size())) {
-        if (err) *err = "Failed to send magic packet (WSA " + std::to_string(WSAGetLastError()) + ").";
-        return false;
+    int last_error = 0;
+    auto send_from = [&](const std::uint32_t* source_ip) {
+        SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock == INVALID_SOCKET) {
+            last_error = WSAGetLastError();
+            return false;
+        }
+        BOOL yes = TRUE;
+        setsockopt(sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&yes), sizeof(yes));
+        bool ok = true;
+        if (source_ip != nullptr) {
+            sockaddr_in src{};
+            src.sin_family = AF_INET;
+            src.sin_addr.s_addr = htonl(*source_ip);
+            ok = bind(sock, reinterpret_cast<const sockaddr*>(&src), sizeof(src)) == 0;
+        }
+        ok = ok && sendto(sock, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0,
+                          reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) == static_cast<int>(pkt.size());
+        if (!ok) last_error = WSAGetLastError();
+        closesocket(sock);
+        return ok;
+    };
+
+    // Windows sends 255.255.255.255 out of one adapter only, which is often Wi-Fi and not the
+    // cable the machine is on, so send it from every adapter.
+    bool sent = false;
+    if (ip_h == 0xFFFFFFFFu) {
+        for (const auto& adapter : list_adapters()) {
+            std::uint32_t source = 0;
+            if (parse_ipv4(adapter.ipv4, source) && send_from(&source)) sent = true;
+        }
     }
-    return true;
+    if (!sent) sent = send_from(nullptr);
+    if (!sent && err) *err = "Failed to send magic packet (WSA " + std::to_string(last_error) + ").";
+    return sent;
 #else
     (void)broadcast_ip;
     (void)port;
@@ -1113,8 +1158,7 @@ bool send_wake_on_lan(std::string_view mac,
 
 bool export_hosts_csv(const std::filesystem::path& path,
                       const std::vector<HostScanResult>& hosts) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
+    std::ostringstream out;
     out << "IP,Hostname,MAC,Vendor,RTT_ms,Method\n";
     for (const auto& h : hosts) {
         out << csv_escape(h.ip) << ','
@@ -1124,13 +1168,12 @@ bool export_hosts_csv(const std::filesystem::path& path,
             << (h.rtt_ms >= 0 ? std::to_string(h.rtt_ms) : "") << ','
             << csv_escape(h.method) << '\n';
     }
-    return static_cast<bool>(out);
+    return write_file_atomic(path, out.str());
 }
 
 bool export_connections_csv(const std::filesystem::path& path,
                             const std::vector<ActiveConnection>& conns) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
+    std::ostringstream out;
     out << "Proto,Local_IP,Local_Port,Remote_IP,Remote_Port,State,PID,Process\n";
     for (const auto& c : conns) {
         out << csv_escape(c.proto) << ','
@@ -1142,7 +1185,7 @@ bool export_connections_csv(const std::filesystem::path& path,
             << c.pid << ','
             << csv_escape(c.process_name) << '\n';
     }
-    return static_cast<bool>(out);
+    return write_file_atomic(path, out.str());
 }
 
 } // namespace hb::net
