@@ -1,11 +1,14 @@
 #include "hb/pdf/document.hpp"
 #include "hb/pdf/links.hpp"
+#include "hb/pdf/render_queue.hpp"
 #include "hb/pdf/view.hpp"
 
 #include "fpdf_edit.h"
 #include "fpdf_save.h"
 #include "fpdfview.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -386,6 +389,117 @@ int main(int argc, char** argv) {
         CHECK(hb::pdf::find_in_page_text(t, 0, "piping", true, 9).empty());
         CHECK(hb::pdf::find_in_page_text(t, 0, "P", true, 2).size() == 2);
         CHECK(hb::pdf::find_in_page_text(t, 0, "  ", false, 9).empty());
+    }
+
+    // Exporting the view
+    {
+        using namespace hb::pdf;
+        auto difference = [](const PageBitmap& a, const PageBitmap& b) {
+            if (a.empty() || a.width != b.width || a.height != b.height) return 255.0;
+            double sum = 0;
+            for (std::size_t i = 0; i < a.bgra.size(); ++i) sum += std::abs(int(a.bgra[i]) - int(b.bgra[i]));
+            return sum / static_cast<double>(a.bgra.size());
+        };
+        float pw = 0, ph = 0;
+        CHECK(doc.page_size_pts(0, pw, ph));
+        const auto view_pdf = tmp / "view.pdf";
+        for (int rot = 0; rot < 4; ++rot) {
+            const PdfRect region{50, 100, 350, 300};
+            const std::vector<ViewPart> view{{&doc, nullptr, 0, region, rot}};
+            CHECK(export_view_pdf(view, view_pdf));
+            PdfDocument saved;
+            CHECK(saved.open(view_pdf) && saved.page_count() == 1);
+            float w = 0, h = 0;
+            CHECK(saved.page_size_pts(0, w, h));
+            const bool sideways = rot % 2 == 1;
+            CHECK(std::fabs(w - (sideways ? 200 : 300)) < 0.5f && std::fabs(h - (sideways ? 300 : 200)) < 0.5f);
+            // The same piece of the rotated sheet, in pixels from its top left corner.
+            const float dx[] = {50, 100, pw - 350, ph - 300}, dy[] = {ph - 300, 50, 100, pw - 350};
+            const auto expected = doc.render_region(0, 2.0f, rot, static_cast<int>(dx[rot] * 2), static_cast<int>(dy[rot] * 2),
+                                                    static_cast<int>(w * 2 + 0.5f), static_cast<int>(h * 2 + 0.5f));
+            const auto blank = PageBitmap{expected.width, expected.height, std::vector<std::uint8_t>(expected.bgra.size(), 255)};
+            const double off = difference(saved.render_page(0, 2.0f), expected), ink = difference(blank, expected);
+            CHECK(ink > 0.5 && off < ink * 0.2);
+            CHECK(difference(render_view(view, 2.0f), expected) < ink * 0.2);
+        }
+        // Markups are part of the view, and two sheets fit next to each other.
+        MarkupItem box{};
+        box.kind = MarkupKind::BoxRect;
+        box.rect = PdfRect{100, 150, 200, 250};
+        box.color_rgba = 0xFF0000FFu;
+        box.stroke_width = 4.0f;
+        const std::vector<MarkupItem> marks{box};
+        const PdfRect left{50, 100, 350, 300};
+        const auto pair = render_view({{&doc, &marks, 0, left, 0}, {&doc, nullptr, 0, left, 0}}, 1.0f);
+        CHECK(pair.width == 600 && pair.height == 200);
+        auto red_at = [&](int x, int y) {
+            const auto* px = &pair.bgra[static_cast<std::size_t>(y * pair.width + x) * 4];
+            return px[2] > 200 && px[1] < 80 && px[0] < 80;
+        };
+        CHECK(red_at(100, 50) && !red_at(400, 50));
+        CHECK(pair.bgra[(100u * 600u + 300u) * 4u] < 200); // the line between them
+        // A smaller part next to a larger one doesn't change the size of either.
+        const auto uneven = render_view({{&doc, &marks, 0, left, 0}, {&doc, nullptr, 0, PdfRect{50, 100, 150, 200}, 0}}, 1.0f);
+        CHECK(uneven.width == 600 && uneven.height == 200);
+        const auto* corner = &uneven.bgra[(50u * 600u + 100u) * 4u];
+        CHECK(corner[2] > 200 && corner[1] < 80);
+        CHECK(!export_view_pdf({}, view_pdf) && render_view({{&doc, nullptr, 0, PdfRect{}, 0}}, 1.0f).empty());
+    }
+
+    // Pasted sections keep their thin lines when shown small
+    {
+        hb::pdf::PageBitmap big{};
+        big.width = 340;
+        big.height = 100;
+        big.bgra.assign(340u * 100u * 4u, 255);
+        for (std::size_t y = 0; y < 100; ++y) {
+            for (std::size_t c = 0; c < 3; ++c) big.bgra[(y * 340u + 171u) * 4u + c] = 0;
+        }
+        const auto small = hb::pdf::shrink_drawing(big, 100, 30);
+        CHECK(small.width == 100 && small.height == 30);
+        int dark = 0, white = 0;
+        for (std::size_t x = 0; x < 100; ++x) {
+            const int v = small.bgra[(15u * 100u + x) * 4u];
+            dark += v < 110;
+            white += v == 255;
+        }
+        CHECK(dark == 1 && white == 99);
+        CHECK(small.bgra[3] == 255);
+        CHECK(hb::pdf::shrink_drawing(big, 340, 100).empty() && hb::pdf::shrink_drawing(big, 400, 90).empty());
+    }
+
+    // Background drawing
+    {
+        using namespace hb::pdf;
+        std::atomic<int> finished{0};
+        RenderQueue queue([&] { ++finished; });
+        auto wait_for = [&](int n) {
+            for (int i = 0; i < 500 && finished < n; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return finished >= n;
+        };
+        const RenderJob whole{&doc, 0, 0, 1.0f}, part{&doc, 0, 1, 2.0f, 10, 20, 120, 80};
+        queue.request(RenderSlot::Page, whole);
+        CHECK(wait_for(1));
+        queue.request(RenderSlot::Page, whole); // already done and waiting to be collected
+        queue.request(RenderSlot::Sharp, part);
+        CHECK(wait_for(2));
+        const auto done = queue.take();
+        CHECK(done.size() == 2 && queue.take().empty());
+        CHECK(done[0].job == whole && done[0].bitmap.bgra == doc.render_page(0, 1.0f).bgra);
+        CHECK(done[1].slot == RenderSlot::Sharp && done[1].bitmap.width == 120 && done[1].bitmap.height == 80);
+        for (int i = 1; i <= 50; ++i) queue.request(RenderSlot::Page, {&doc, 0, 0, 1.0f + 0.01f * static_cast<float>(i)});
+        bool latest = false;
+        for (int i = 0; i < 500 && !latest; ++i) {
+            for (const auto& d : queue.take()) latest |= d.job.zoom == 1.5f;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(latest);
+        queue.request(RenderSlot::Page, whole);
+        queue.reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(queue.take().empty());
+        queue.request(RenderSlot::Page, whole);
+        queue.stop();
     }
 
     // Sheet references

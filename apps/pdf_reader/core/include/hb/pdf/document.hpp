@@ -101,6 +101,24 @@ struct MarkupItem {
 };
 
 // Safe to use from several threads: calls into PDFium, which is not thread-safe, run one at a time.
+class PdfDocument;
+
+// A piece of a sheet as seen on screen.
+struct ViewPart {
+    const PdfDocument* doc = nullptr;
+    const std::vector<MarkupItem>* markups = nullptr; // drawn on top; may be null
+    int page_index = 0;
+    PdfRect region;
+    int rotation_steps = 0;
+};
+
+// Saves one view, or two side by side, as a one-page PDF at the size of the sheet. Lines and text stay
+// sharp and searchable. The sheet is cropped, not cut: what lies outside the view stays in the file, hidden.
+bool export_view_pdf(const std::vector<ViewPart>& parts, const std::filesystem::path& out_path,
+                     std::string* error_out = nullptr);
+// The same as an image, `scale` pixels per point (less if it would be larger than kMaxPagePixels).
+PageBitmap render_view(const std::vector<ViewPart>& parts, float scale);
+
 class PdfDocument {
 public:
     PdfDocument();
@@ -121,7 +139,8 @@ public:
     const std::vector<MarkupItem>& saved_markups() const noexcept { return saved_markups_; }
     bool page_size_pts(int page_index, float& width, float& height) const;
 
-    PageBitmap render_page(int page_index, float scale, int rotation_steps = 0) const;
+    // keep_loaded: hold on to the page, which makes drawing it again much faster.
+    PageBitmap render_page(int page_index, float scale, int rotation_steps = 0, bool keep_loaded = true) const;
     // Part of the page at full sharpness, at any scale. x, y, width and height are pixels of the whole
     // rotated page at `scale`, measured from its top-left corner.
     PageBitmap render_region(int page_index, float scale, int rotation_steps,
@@ -167,7 +186,15 @@ private:
     std::filesystem::path path_;
     std::vector<MarkupItem> saved_markups_;
     int page_count_ = 0;
-    mutable std::vector<std::pair<float, float>> page_sizes_; // filled on demand; width 0 = not read yet
+    std::vector<std::pair<float, float>> page_sizes_;
+
+    // The last few pages drawn, most recent last. Only used while PDFium is locked.
+    static constexpr std::size_t kLoadedPages = 4;
+    mutable std::vector<std::pair<int, void*>> loaded_pages_; // FPDF_PAGE
+    void* loaded_page(int page_index) const;
+    void close_loaded_pages() const;
+
+    friend void* compose_view(const std::vector<ViewPart>& parts, std::string* error_out);
     std::vector<std::uint8_t> file_bytes_;
     std::filesystem::file_time_type loaded_mtime_{};
     bool has_loaded_mtime_ = false;
@@ -181,6 +208,10 @@ std::pair<float, float> snap_point_ortho(float x0, float y0, float x1, float y1)
 std::pair<float, float> compute_polygon_area_perimeter_pts(const std::vector<std::pair<float, float>>& pts);
 std::string format_area_perimeter(float area_pts2, float perim_pts, float pts_per_unit, bool metric);
 std::string format_measurement(float pdf_dist_pts, float pts_per_unit, bool metric);
+// Makes a picture of a drawing smaller while keeping thin lines and lettering dark, as on the sheet itself.
+// Returns an empty bitmap if the new size isn't smaller.
+PageBitmap shrink_drawing(const PageBitmap& src, int width, int height);
+
 PageBitmap compute_visual_diff(const PageBitmap& rev_a, const PageBitmap& rev_b);
 
 bool export_markups_csv(const std::vector<MarkupItem>& markups,

@@ -46,6 +46,7 @@ add_library(hb_ui STATIC
     src/theme.cpp
     src/platform.cpp
     src/screenshot.cpp
+    src/window.cpp
 )
 
 target_include_directories(hb_ui PUBLIC

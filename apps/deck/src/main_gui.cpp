@@ -4,6 +4,7 @@
 #include "hb/prefs.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
+#include "hb/ui/window.hpp"
 #include "hb/version.hpp"
 
 #include <SDL3/SDL.h>
@@ -363,6 +364,7 @@ int main(int argc, char** argv) {
     SDL_Window* window = SDL_CreateWindow(title.c_str(), init_w, init_h,
                                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window) SDL_SetWindowMinimumSize(window, 940, 580);
+    if (screenshot_path.empty()) hb::ui::restore_window(window, prefs);
     SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, screenshot_path.empty() ? nullptr : "software") : nullptr;
     if (!renderer && window) renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) { SDL_Quit(); return 1; }
@@ -874,11 +876,8 @@ int main(int argc, char** argv) {
 
     app.join_threads();
     if (screenshot_path.empty()) {
-        int ww = init_w, wh = init_h;
-        SDL_GetWindowSize(window, &ww, &wh);
         prefs.set_bool("dark_theme", app.dark_theme);
-        prefs.set_int("win_w", ww);
-        prefs.set_int("win_h", wh);
+        hb::ui::save_window(window, prefs);
         prefs.save(prefs_path);
     }
 

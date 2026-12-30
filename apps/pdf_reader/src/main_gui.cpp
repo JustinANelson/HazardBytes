@@ -1,5 +1,6 @@
 #include "hb/pdf/document.hpp"
 #include "hb/pdf/links.hpp"
+#include "hb/pdf/render_queue.hpp"
 #include "hb/pdf/view.hpp"
 #include "hb/portable.hpp"
 #include "hb/prefs.hpp"
@@ -7,6 +8,7 @@
 #include "imgui_internal.h" // SetKeyOwner
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
+#include "hb/ui/window.hpp"
 #include "hb/version.hpp"
 
 #include <SDL3/SDL.h>
@@ -173,8 +175,9 @@ struct SharpPart {
         if (tex != nullptr) SDL_DestroyTexture(tex);
         *this = {};
     }
-    void update(SDL_Renderer* renderer, const hb::pdf::PdfDocument& doc, int page_index, int rotation,
-                const hb::pdf::ViewState& v, float page_w, float page_h, ImVec2 canvas) {
+    // Asks for a drawing of what is in view, unless this is it already.
+    void request(hb::pdf::RenderQueue& queue, hb::pdf::RenderSlot slot, const hb::pdf::PdfDocument& doc, int page_index, int rotation,
+                 const hb::pdf::ViewState& v, float page_w, float page_h, ImVec2 canvas) const {
         const ImVec2 pad = ImGui::GetStyle().WindowPadding; // the page shows through the padding too
         const int x0 = std::max(0, static_cast<int>(std::floor(-v.pan_x - pad.x)));
         const int y0 = std::max(0, static_cast<int>(std::floor(-v.pan_y - pad.y)));
@@ -182,23 +185,153 @@ struct SharpPart {
         const int y1 = static_cast<int>(std::ceil(std::min(page_h * v.zoom, canvas.y + pad.y - v.pan_y)));
         if (x1 <= x0 || y1 <= y0) return;
         if (page == page_index && rot == rotation && zoom == v.zoom && x == x0 && y == y0 && w == x1 - x0 && h == y1 - y0) return;
+        queue.request(slot, {&doc, page_index, rotation, v.zoom, x0, y0, x1 - x0, y1 - y0});
+    }
+    void receive(SDL_Texture* drawn, const hb::pdf::RenderJob& job) {
         clear();
-        tex = create_texture_from_bitmap(renderer, doc.render_region(page_index, v.zoom, rotation, x0, y0, x1 - x0, y1 - y0));
-        page = page_index;
-        rot = rotation;
-        zoom = v.zoom;
-        x = x0;
-        y = y0;
-        w = x1 - x0;
-        h = y1 - y0;
+        tex = drawn;
+        page = job.page;
+        rot = job.rotation;
+        zoom = job.zoom;
+        x = job.x;
+        y = job.y;
+        w = job.w;
+        h = job.h;
     }
     // While the view moves, the last sharp part is drawn where it belongs until a new one is ready.
     void draw(ImDrawList* dl, int page_index, int rotation, ImVec2 origin, float now_zoom, ImU32 tint) const {
-        if (tex == nullptr || page != page_index || rot != rotation) return;
+        if (tex == nullptr || page != page_index || rot != rotation || now_zoom < zoom * 0.5f) return;
         const float k = now_zoom / zoom;
         const ImVec2 d0(origin.x + x * k, origin.y + y * k);
         dl->AddImage(reinterpret_cast<ImTextureID>(tex), d0, ImVec2(d0.x + w * k, d0.y + h * k), ImVec2(0, 0), ImVec2(1, 1), tint);
     }
+};
+
+// Whole sheets drawn recently. The best one is shown, stretched if need be, until a better one is ready.
+struct PageImages {
+    struct Image {
+        const hb::pdf::PdfDocument* doc = nullptr;
+        int page = -1, rot = 0;
+        float zoom = 0.0f;
+        SDL_Texture* tex = nullptr; // null if the sheet could not be drawn
+        std::size_t bytes = 0;
+        int last_used = 0;
+
+        bool is_for(float wanted) const { return std::fabs(zoom - wanted) < wanted * 0.002f; }
+    };
+    std::vector<Image> images;
+    static constexpr std::size_t kBudget = 260u << 20;
+
+    const Image* find(const hb::pdf::PdfDocument* doc, int page, int rot) {
+        for (auto& i : images) {
+            if (i.doc != doc || i.page != page || i.rot != rot) continue;
+            i.last_used = ImGui::GetFrameCount();
+            return &i;
+        }
+        return nullptr;
+    }
+    // Call before anything is drawn in a frame: it may destroy older images.
+    void add(const hb::pdf::RenderJob& job, const hb::pdf::PageBitmap& bmp, SDL_Texture* tex) {
+        std::erase_if(images, [&](const Image& i) {
+            if (i.doc != job.doc || i.page != job.page || i.rot != job.rotation) return false;
+            if (i.tex != nullptr) SDL_DestroyTexture(i.tex);
+            return true;
+        });
+        images.push_back({job.doc, job.page, job.rotation, job.zoom, tex, bmp.bgra.size(), ImGui::GetFrameCount()});
+        auto total = [&] {
+            std::size_t sum = 0;
+            for (const auto& i : images) sum += i.bytes;
+            return sum;
+        };
+        while (images.size() > 2 && total() > kBudget) {
+            const auto oldest = std::min_element(images.begin(), images.end(), [](const auto& a, const auto& b) { return a.last_used < b.last_used; });
+            if (oldest->last_used >= ImGui::GetFrameCount() - 2) break;
+            if (oldest->tex != nullptr) SDL_DestroyTexture(oldest->tex);
+            images.erase(oldest);
+        }
+    }
+    void clear() {
+        for (auto& i : images) if (i.tex != nullptr) SDL_DestroyTexture(i.tex);
+        images.clear();
+    }
+};
+
+// Puts an image on the system clipboard, for pasting into e-mail, chat or documents.
+bool copy_image_to_clipboard(const hb::pdf::PageBitmap& bmp) {
+    if (bmp.empty()) return false;
+    static std::vector<std::uint8_t> file; // SDL may read it for as long as it stays on the clipboard
+    const std::size_t row = (static_cast<std::size_t>(bmp.width) * 3 + 3) / 4 * 4, pixels = row * static_cast<std::size_t>(bmp.height);
+    std::vector<std::uint8_t> out(54 + pixels, 0);
+    auto put = [&](std::size_t at, std::uint32_t v, int bytes) {
+        for (int i = 0; i < bytes; ++i) out[at + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(v >> (8 * i));
+    };
+    out[0] = 'B';
+    out[1] = 'M';
+    put(2, static_cast<std::uint32_t>(out.size()), 4);
+    put(10, 54, 4);
+    put(14, 40, 4);
+    put(18, static_cast<std::uint32_t>(bmp.width), 4);
+    put(22, static_cast<std::uint32_t>(bmp.height), 4);
+    put(26, 1, 2);
+    put(28, 24, 2);
+    put(34, static_cast<std::uint32_t>(pixels), 4);
+    for (int y = 0; y < bmp.height; ++y) {
+        const std::uint8_t* from = &bmp.bgra[static_cast<std::size_t>(bmp.height - 1 - y) * static_cast<std::size_t>(bmp.width) * 4];
+        std::uint8_t* to = &out[54 + static_cast<std::size_t>(y) * row];
+        for (int x = 0; x < bmp.width; ++x, from += 4, to += 3) {
+            to[0] = from[0];
+            to[1] = from[1];
+            to[2] = from[2];
+        }
+    }
+    SDL_ClearClipboardData();
+    file = std::move(out);
+    const char* types[] = {"image/bmp"};
+    return SDL_SetClipboardData([](void*, const char*, std::size_t* size) -> const void* {
+        *size = file.size();
+        return file.data();
+    }, nullptr, nullptr, types, 1);
+}
+
+// Lays out groups of buttons with a line between them. A group that no longer fits moves to the next line as a whole.
+class ToolbarRow {
+public:
+    explicit ToolbarRow(bool& needs_redraw) : needs_redraw_(needs_redraw) {}
+
+    static constexpr float kGap = 17.0f; // between two groups, including the line
+    static float width_of(const char* id) { return ImGui::GetStateStorage()->GetFloat(ImGui::GetID(id), 0.0f); }
+
+    void begin(const char* id) {
+        const float width = width_of(id); // as measured in the previous frame
+        const float right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+        if (any_ && end_.x + kGap + width <= right) {
+            const float x = std::floor(end_.x + kGap * 0.5f);
+            ImGui::GetWindowDrawList()->AddLine(ImVec2(x, top_ + 2.0f), ImVec2(x, end_.y - 2.0f),
+                                                ImGui::GetColorU32(ImGuiCol_TextDisabled, 0.6f), 1.0f);
+            ImGui::SameLine(0.0f, kGap);
+        }
+        any_ = true;
+        id_ = ImGui::GetID(id);
+        ImGui::BeginGroup();
+    }
+    void end() {
+        ImGui::EndGroup();
+        top_ = ImGui::GetItemRectMin().y;
+        end_ = ImGui::GetItemRectMax();
+        const float width = ImGui::GetItemRectSize().x;
+        float& known = *ImGui::GetStateStorage()->GetFloatRef(id_, 0.0f);
+        if (std::fabs(known - width) > 0.5f) {
+            known = width;
+            needs_redraw_ = true;
+        }
+    }
+
+private:
+    bool& needs_redraw_;
+    bool any_ = false;
+    ImGuiID id_ = 0;
+    float top_ = 0.0f;
+    ImVec2 end_{};
 };
 
 struct ColorSwatch {
@@ -276,35 +409,135 @@ struct PdfAppState {
     float pinned_pan_y = 20.0f;
 
     // Texture caches
-    SDL_Texture* page_tex = nullptr;
-    int cached_page = -1;
-    int cached_rot = -1;
-    int cached_zoom_bucket = -1;
+    hb::pdf::RenderQueue renders{[] {
+        SDL_Event ev{};
+        ev.type = SDL_EVENT_USER; // wakes the window to show the result
+        SDL_PushEvent(&ev);
+    }};
+    PageImages images;
     float page_w_pts = 612.0f;
     float page_h_pts = 792.0f;
 
-    SDL_Texture* pinned_tex = nullptr;
-    int p_cached_page = -1;
-    int p_cached_rot = -1;
-    int p_cached_zoom_bucket = -1;
     float pinned_w_pts = 612.0f;
     float pinned_h_pts = 792.0f;
 
     SDL_Texture* diff_tex = nullptr;
-    int d_cached_a = -1;
-    int d_cached_b = -1;
-    int d_cached_rot = -1;
-    int d_cached_zoom_bucket = -1;
+    hb::pdf::RenderJob diff_job;
+    std::vector<hb::pdf::ViewPart> parts_in_view;  // as last drawn, left to right
+    std::vector<hb::pdf::ViewPart> parts_to_export;
+    bool diff_in_view = false;
+
+    // Shows drawings the background thread has finished. Call before anything is drawn in a frame.
+    void collect_renders(SDL_Renderer* renderer) {
+        using Slot = hb::pdf::RenderSlot;
+        for (auto* old : retired_textures) SDL_DestroyTexture(old);
+        retired_textures.clear();
+        for (const auto& d : renders.take()) {
+            SDL_Texture* tex = create_texture_from_bitmap(renderer, d.bitmap);
+            switch (d.slot) {
+                case Slot::Sharp: sharp.receive(tex, d.job); break;
+                case Slot::LeftSharp: pinned_sharp.receive(tex, d.job); break;
+                case Slot::Diff:
+                    if (diff_tex != nullptr) SDL_DestroyTexture(diff_tex);
+                    diff_tex = tex;
+                    diff_job = d.job;
+                    break;
+                case Slot::Thumb:
+                    if (auto& old = thumb_textures[d.job.page]; old != nullptr) SDL_DestroyTexture(old);
+                    thumb_textures[d.job.page] = tex;
+                    break;
+                default: images.add(d.job, d.bitmap, tex); break;
+            }
+        }
+    }
+
+    // Draws a sheet as well as currently possible and asks for something better if needed.
+    void draw_sheet(ImDrawList* dl, const hb::pdf::PdfDocument& from, int page, float w_pts, float h_pts, ImVec2 origin,
+                    const hb::pdf::ViewState& v, ImVec2 canvas, bool settled, bool left) {
+        using Slot = hb::pdf::RenderSlot;
+        // The whole-sheet image has a size limit. Past it, or until it is ready, the visible part is drawn by itself.
+        const float page_zoom = std::min(v.zoom, hb::pdf::PdfDocument::kMaxPagePixels / std::max(1.0f, std::max(w_pts, h_pts)));
+        const auto* image = images.find(&from, page, rotation);
+        const bool exact = image != nullptr && image->is_for(page_zoom);
+        const bool enlarged = v.zoom > page_zoom * 1.02f;
+        const bool all_visible = w_pts * v.zoom <= canvas.x + 1.0f && h_pts * v.zoom <= canvas.y + 1.0f;
+        auto& part = left ? pinned_sharp : sharp;
+        if (settled && (enlarged || (!exact && !all_visible))) {
+            part.request(renders, left ? Slot::LeftSharp : Slot::Sharp, from, page, rotation, v, w_pts, h_pts, canvas);
+        }
+        if (!exact && (settled || image == nullptr)) {
+            renders.request(left ? Slot::LeftPage : Slot::Page, {&from, page, rotation, page_zoom});
+        }
+        const ImVec2 end(origin.x + w_pts * v.zoom, origin.y + h_pts * v.zoom);
+        dl->AddRectFilled(origin, end, IM_COL32_WHITE);
+        SDL_Texture* tex = image != nullptr ? image->tex : nullptr;
+        if (image == nullptr) {
+            const auto thumb = thumb_textures.find(page);
+            if (&from == &doc && rotation == 0 && thumb != thumb_textures.end()) tex = thumb->second;
+        }
+        if (tex != nullptr) {
+            dl->AddImage(reinterpret_cast<ImTextureID>(tex), origin, end);
+        } else if (image == nullptr) {
+            const char* note = "Drawing the sheet...";
+            const ImVec2 size = ImGui::CalcTextSize(note), c0 = dl->GetClipRectMin(), c1 = dl->GetClipRectMax();
+            dl->AddText(ImVec2((c0.x + c1.x - size.x) * 0.5f, (c0.y + c1.y - size.y) * 0.5f), IM_COL32(120, 120, 120, 255), note);
+        }
+        if (enlarged || !exact) part.draw(dl, page, rotation, origin, v.zoom, IM_COL32_WHITE);
+    }
+
+    // Notes which part of a sheet is on screen, for exporting and copying the view.
+    void note_view(const hb::pdf::PdfDocument& from, int page, float page_w, float page_h, ImVec2 origin, float z, ImVec2 canvas_at, ImVec2 canvas) {
+        const auto [x0, y0] = screen_to_pdf(canvas_at, page_w, page_h, origin, z, rotation);
+        const auto [x1, y1] = screen_to_pdf(ImVec2(canvas_at.x + canvas.x, canvas_at.y + canvas.y), page_w, page_h, origin, z, rotation);
+        const hb::pdf::PdfRect seen{std::max(0.0f, std::min(x0, x1)), std::max(0.0f, std::min(y0, y1)),
+                                    std::min(page_w, std::max(x0, x1)), std::min(page_h, std::max(y0, y1))};
+        if (seen.right - seen.left < 1.0f || seen.top - seen.bottom < 1.0f) return;
+        parts_in_view.push_back({&from, &from == &doc && !diff_in_view ? &markups : nullptr, page, seen, rotation});
+    }
+
+    std::string view_file_name() const {
+        std::string name = doc.path().stem().string();
+        for (const auto& part : parts_in_view) {
+            const auto number = part.doc == &doc && part.page_index < static_cast<int>(sheet_names.size())
+                                    ? hb::pdf::sheet_number_in(sheet_names[static_cast<std::size_t>(part.page_index)]) : std::string{};
+            name += "_" + (number.empty() ? "p" + std::to_string(part.page_index + 1) : number);
+        }
+        return name + "_view.pdf";
+    }
+
+    void export_view(SDL_Window* window) {
+        if (parts_in_view.empty() || diff_in_view) return;
+        parts_to_export = parts_in_view;
+        static constexpr SDL_DialogFileFilter kPdf[] = {{"PDF files", "pdf"}, {"All files", "*"}};
+        SDL_ShowSaveFileDialog(on_path_picked, &export_view_pick, window, kPdf, 2, view_file_name().c_str());
+    }
+
+    void copy_view() {
+        if (parts_in_view.empty()) return;
+        // Twice the size on screen, so small lettering stays readable when pasted.
+        const float scale = std::max(1.0f, zoom * 2.0f);
+        hb::pdf::PageBitmap image;
+        if (diff_in_view && parts_in_view.size() == 2) {
+            image = hb::pdf::compute_visual_diff(hb::pdf::render_view({parts_in_view[0]}, scale), hb::pdf::render_view({parts_in_view[1]}, scale));
+        } else {
+            image = hb::pdf::render_view(parts_in_view, scale);
+        }
+        const bool ok = copy_image_to_clipboard(image);
+        show_toast(ok ? "View copied. Paste it into an e-mail, chat or document." : "The view could not be copied.");
+    }
 
     std::unordered_map<std::uint32_t, SDL_Texture*> stamp_textures;
+    std::unordered_map<std::uint32_t, std::pair<int, int>> stamp_sizes; // in pixels, as made for the screen
+    std::vector<SDL_Texture*> retired_textures;                         // may still be used by the frame being built
 
     // Tools & markups
     ToolMode tool = ToolMode::Pan;
     ToolMode tool_before_zoom = ToolMode::Pan;
     bool dragging_zoom = false;
+    bool dragging_left_zoom = false; // the same on the left sheet, side by side
     ImVec2 zoom_drag_start{}; // canvas pixels
     void toggle_zoom_area() {
-        dragging_zoom = false;
+        dragging_zoom = dragging_left_zoom = false;
         if (tool == ToolMode::ZoomArea) {
             tool = tool_before_zoom;
         } else {
@@ -334,13 +567,71 @@ struct PdfAppState {
         float stroke_width = 2.5f;
         float font_size = 13.0f;
     };
-    std::vector<ToolPreset> tool_chest = {
-        {"Electrical - Red", static_cast<int>(ToolMode::Box), 0, 2.5f, 13.0f},
-        {"Plumbing - Blue", static_cast<int>(ToolMode::Arrow), 1, 2.5f, 13.0f},
-        {"HVAC - Green", static_cast<int>(ToolMode::Callout), 3, 2.5f, 13.0f},
-        {"RFI Cloud - Red", static_cast<int>(ToolMode::Cloud), 0, 2.2f, 13.0f},
-        {"Field Note - Amber", static_cast<int>(ToolMode::Comment), 2, 2.0f, 13.0f},
-    };
+    std::vector<ToolPreset> tool_chest = default_tool_chest();
+
+    static std::vector<ToolPreset> default_tool_chest() {
+        auto make = [](const char* name, ToolMode mode, int color, float width) {
+            return ToolPreset{name, static_cast<int>(mode), color, width, 13.0f};
+        };
+        return {
+            make("Needs correction", ToolMode::Cloud, 0, 2.5f),
+            make("Correction note", ToolMode::Callout, 0, 2.5f),
+            make("Question / RFI", ToolMode::Callout, 1, 2.5f),
+            make("Look at this", ToolMode::Highlight, 2, 2.5f),
+            make("Checked, OK", ToolMode::Highlight, 3, 2.5f),
+            make("Field note", ToolMode::Comment, 2, 2.5f),
+            make("Redline pen", ToolMode::Freehand, 0, 4.0f),
+        };
+    }
+
+    // The tools a preset can hold; null for the others, such as Pan.
+    static const char* preset_tool_name(int mode) {
+        switch (static_cast<ToolMode>(mode)) {
+            case ToolMode::AddText: return "Text";
+            case ToolMode::Comment: return "Comment";
+            case ToolMode::Callout: return "Callout";
+            case ToolMode::Highlight: return "Highlight";
+            case ToolMode::Cloud: return "Cloud";
+            case ToolMode::Box: return "Box";
+            case ToolMode::Arrow: return "Arrow";
+            case ToolMode::Freehand: return "Pen";
+            case ToolMode::Measure: return "Measure";
+            case ToolMode::Area: return "Area";
+            default: return nullptr;
+        }
+    }
+
+    // One preset per "|": tool,color,width,font size,name
+    std::string tool_chest_text() const {
+        std::string out;
+        for (const auto& t : tool_chest) {
+            char numbers[64];
+            std::snprintf(numbers, sizeof(numbers), "%d,%d,%d,%d,", t.tool_mode, t.color_idx,
+                          static_cast<int>(std::lround(t.stroke_width * 10.0f)), static_cast<int>(std::lround(t.font_size)));
+            std::string name = t.name;
+            std::replace(name.begin(), name.end(), '|', '/');
+            if (!out.empty()) out += '|';
+            out += numbers + name;
+        }
+        return out.empty() ? "none" : out;
+    }
+    void load_tool_chest(const std::string& text) {
+        if (text.empty()) return; // never changed: keep the ones supplied
+        tool_chest.clear();
+        std::size_t from = 0;
+        while (from < text.size()) {
+            const std::size_t to = std::min(text.find('|', from), text.size());
+            const std::string item = text.substr(from, to - from);
+            from = to + 1;
+            int mode = 0, color = 0, width = 0, font = 0, used = 0;
+            if (std::sscanf(item.c_str(), "%d,%d,%d,%d,%n", &mode, &color, &width, &font, &used) != 4 || used <= 0) continue;
+            if (preset_tool_name(mode) == nullptr || static_cast<std::size_t>(used) >= item.size()) continue;
+            tool_chest.push_back({item.substr(static_cast<std::size_t>(used)), mode,
+                                  std::clamp(color, 0, static_cast<int>(std::size(kPalette)) - 1),
+                                  std::clamp(static_cast<float>(width) / 10.0f, 1.0f, 12.0f),
+                                  std::clamp(static_cast<float>(font), 8.0f, 48.0f)});
+        }
+    }
     char new_preset_buf[64]{};
 
     std::unordered_map<int, SDL_Texture*> thumb_textures;
@@ -442,21 +733,15 @@ struct PdfAppState {
         return true;
     }
 
-    // Background page +/- 1 pre-render cache
-    std::mutex prefetch_mutex;
-    int prefetch_page = -1;
-    int prefetch_rot = -1;
-    int prefetch_bucket = -1;
-    hb::pdf::PageBitmap prefetch_bmp;
-    std::thread prefetch_worker;
     ~PdfAppState() {
-        if (prefetch_worker.joinable()) prefetch_worker.join();
+        renders.stop();
         stop_reading_text();
     }
 
     // The text of every sheet is read once in the background, so searches don't have to wait for it.
     // The window only looks at the first text_pages_read entries; the thread only writes later ones.
     std::vector<hb::pdf::PageText> page_text;
+    std::vector<std::vector<hb::pdf::SheetLink>> stored_links;
     std::atomic<int> text_pages_read{0};
     std::atomic<int> pages_without_text{0};
     std::atomic<bool> text_stop{false};
@@ -466,15 +751,18 @@ struct PdfAppState {
         if (text_worker.joinable()) text_worker.join();
         text_pages_read = 0;
         page_text.clear();
+        stored_links.clear();
     }
     void start_reading_text() {
         stop_reading_text();
         text_stop = false;
         pages_without_text = 0;
         page_text.resize(static_cast<std::size_t>(doc.page_count()));
+        stored_links.resize(page_text.size());
         text_worker = std::thread([this] {
             for (int i = 0; i < static_cast<int>(page_text.size()) && !text_stop; ++i) {
                 page_text[static_cast<std::size_t>(i)] = doc.read_page_text(i);
+                stored_links[static_cast<std::size_t>(i)] = doc.read_links(i);
                 if (page_text[static_cast<std::size_t>(i)].text.empty()) ++pages_without_text;
                 text_pages_read = i + 1;
                 if (i % 20 == 0 || i + 1 == static_cast<int>(page_text.size())) { // new sheet links may have turned up
@@ -486,30 +774,6 @@ struct PdfAppState {
             }
         });
     }
-    void kick_prefetch(int page_idx, float z, int rot) {
-        if (!doc.is_open() || page_idx < 0 || page_idx >= doc.page_count()) return;
-        const int zb = static_cast<int>(std::round(z * 100.0f));
-        {
-            std::lock_guard<std::mutex> lock(prefetch_mutex);
-            if (prefetch_page == page_idx && prefetch_rot == rot && std::abs(prefetch_bucket - zb) < 10) return;
-        }
-        if (prefetch_worker.joinable()) prefetch_worker.join();
-        prefetch_worker = std::thread([this, page_idx, z, rot, zb]() {
-            auto bmp = doc.render_page(page_idx, z, rot);
-            std::lock_guard<std::mutex> lock(prefetch_mutex);
-            prefetch_page = page_idx;
-            prefetch_rot = rot;
-            prefetch_bucket = zb;
-            prefetch_bmp = std::move(bmp);
-        });
-    }
-
-    void cancel_prefetch() {
-        if (prefetch_worker.joinable()) prefetch_worker.join();
-        prefetch_page = -1;
-        prefetch_bmp = {};
-    }
-
     // Active drag state
     bool dragging_pan = false;
     bool dragging_create = false;
@@ -576,8 +840,6 @@ struct PdfAppState {
     char outline_filter_buf[128]{};
     char picker_filter_buf[128]{};
     bool open_right_picker = false;
-    bool thumbs_pending = false;   // a thumbnail was drawn this frame, or more are waiting
-    bool thumbs_more = false;
     int thumbs_last_frame = -10;
 
     std::string sheet_label(int page) const {
@@ -592,11 +854,7 @@ struct PdfAppState {
     hb::pdf::SheetIndex sheet_index;
     std::vector<bool> sheet_has_number;
     int title_blocks_checked = 0;
-    struct PageLinks {
-        std::vector<hb::pdf::SheetLink> stored, all;
-        bool has_text = false;
-    };
-    std::unordered_map<int, PageLinks> page_links;
+    std::unordered_map<int, std::vector<hb::pdf::SheetLink>> page_links;
     bool show_links = true;
     int link_menu_page = -1;
     bool link_pressed = false;
@@ -645,26 +903,24 @@ struct PdfAppState {
             changed = true;
             if (sheet_names[i].empty()) sheet_names[i] = number;
         }
-        if (changed) {
-            for (auto& [page, links] : page_links) links.has_text = false;
-        }
+        if (changed) page_links.clear();
     }
 
     const std::vector<hb::pdf::SheetLink>& links_on(int page) {
+        static const std::vector<hb::pdf::SheetLink> kNone;
+        if (page >= text_pages_read) return kNone; // still being read
         const auto [it, is_new] = page_links.try_emplace(page);
         auto& links = it->second;
-        if (is_new) links.all = links.stored = doc.read_links(page);
-        if (!links.has_text && page < text_pages_read) {
-            links.all = links.stored;
+        if (is_new) {
+            const auto& stored = stored_links[static_cast<std::size_t>(page)];
+            links = stored;
             for (auto& found : hb::pdf::find_sheet_links(page_text[static_cast<std::size_t>(page)], page, sheet_index)) {
                 const float cx = (found.box.left + found.box.right) * 0.5f, cy = (found.box.bottom + found.box.top) * 0.5f;
-                const bool known = std::any_of(links.stored.begin(), links.stored.end(),
-                                               [&](const auto& l) { return l.box.contains(cx, cy); });
-                if (!known) links.all.push_back(std::move(found)); // the drawing's own links win
+                const bool known = std::any_of(stored.begin(), stored.end(), [&](const auto& l) { return l.box.contains(cx, cy); });
+                if (!known) links.push_back(std::move(found)); // the drawing's own links win
             }
-            links.has_text = true;
         }
-        return links.all;
+        return links;
     }
 
     // Marks the links on a page and returns the one under the mouse, if any.
@@ -855,6 +1111,7 @@ struct PdfAppState {
     PendingPathPick compare_pick;
     PendingPathPick export_png_pick;
     PendingPathPick export_csv_pick;
+    PendingPathPick export_view_pick;
     PendingPathPick export_md_pick;
     PendingPathPick extract_save_pick;
     PendingPathPick merge_open_pick;
@@ -868,14 +1125,14 @@ struct PdfAppState {
     }
 
     void clear_caches() {
-        if (page_tex != nullptr) { SDL_DestroyTexture(page_tex); page_tex = nullptr; }
-        if (pinned_tex != nullptr) { SDL_DestroyTexture(pinned_tex); pinned_tex = nullptr; }
+        renders.reset();
+        images.clear();
+        parts_in_view.clear();
+        parts_to_export.clear();
         if (diff_tex != nullptr) { SDL_DestroyTexture(diff_tex); diff_tex = nullptr; }
         sharp.clear();
         pinned_sharp.clear();
-        cached_page = p_cached_page = d_cached_a = d_cached_b = -1;
-        cached_rot = p_cached_rot = d_cached_rot = -1;
-        cached_zoom_bucket = p_cached_zoom_bucket = d_cached_zoom_bucket = -1;
+        diff_job = {};
         clear_thumb_textures();
     }
 
@@ -884,6 +1141,7 @@ struct PdfAppState {
             if (tex != nullptr) SDL_DestroyTexture(tex);
         }
         stamp_textures.clear();
+        stamp_sizes.clear();
     }
 
     hb::pdf::MarkupItem* find_markup(std::uint32_t id) {
@@ -909,7 +1167,6 @@ struct PdfAppState {
 
     bool open_file(const std::filesystem::path& p) {
         std::string err;
-        cancel_prefetch(); // it reads from the document being replaced
         stop_reading_text();
         if (!doc.open(p, &err)) {
             show_toast("Open failed: " + err);
@@ -985,7 +1242,7 @@ struct PdfAppState {
             current_page = clamped;
             page_jump_input = clamped + 1;
             selected_markup_id = 0;
-            dragging_create = dragging_move = dragging_resize = dragging_zoom = false;
+            dragging_create = dragging_move = dragging_resize = dragging_zoom = dragging_left_zoom = false;
         }
     }
 
@@ -1014,6 +1271,7 @@ struct PdfAppState {
         selected_markup_id = markups.back().id;
         unsaved_changes = true;
         tool = ToolMode::Select;
+        show_toast("Pasted at the scale of the sheet. Drag the blue corner to make it larger or smaller.", 7.0);
     }
 
     void clear_search() {
@@ -1137,12 +1395,24 @@ void draw_markup_on_canvas(PdfAppState& app,
     switch (m.kind) {
         case hb::pdf::MarkupKind::StampPaste: {
             auto it = app.stamp_textures.find(m.id);
-            if (it == app.stamp_textures.end() && !m.stamp_bitmap.empty()) {
-                SDL_Texture* t = create_texture_from_bitmap(renderer, m.stamp_bitmap);
-                if (t != nullptr) it = app.stamp_textures.emplace(m.id, t).first;
+            // Made for the size on screen, once the view and the picture are at rest.
+            const int full_w = m.stamp_bitmap.width, full_h = m.stamp_bitmap.height;
+            const std::pair<int, int> size{std::clamp(static_cast<int>(std::lround(nr.width() * zoom)), 1, std::max(1, full_w)),
+                                           std::clamp(static_cast<int>(std::lround(nr.height() * zoom)), 1, std::max(1, full_h))};
+            const bool have = it != app.stamp_textures.end();
+            const bool at_rest = zoom == app.zoom && !app.view_settling && !app.dragging_resize;
+            if (!m.stamp_bitmap.empty() && (!have || (at_rest && app.stamp_sizes[m.id] != size))) {
+                const auto smaller = hb::pdf::shrink_drawing(m.stamp_bitmap, size.first, size.second);
+                if (SDL_Texture* t = create_texture_from_bitmap(renderer, smaller.empty() ? m.stamp_bitmap : smaller)) {
+                    if (have) app.retired_textures.push_back(it->second);
+                    it = app.stamp_textures.insert_or_assign(m.id, t).first;
+                    app.stamp_sizes[m.id] = size;
+                }
             }
             if (it != app.stamp_textures.end() && it->second != nullptr) {
-                dl->AddImage(reinterpret_cast<ImTextureID>(it->second), mn, mx);
+                auto corner = [&](float x, float y) { return pdf_to_screen(x, y, pw, ph, page_origin, zoom, rot); };
+                dl->AddImageQuad(reinterpret_cast<ImTextureID>(it->second), corner(nr.left, nr.top), corner(nr.right, nr.top),
+                                 corner(nr.right, nr.bottom), corner(nr.left, nr.bottom)); // turns with the sheet
             }
             dl->AddRect(mn, mx, selected ? IM_COL32(37, 99, 235, 255) : IM_COL32(100, 116, 139, 140),
                         0.0f, 0, selected ? 2.0f : 1.0f);
@@ -1329,6 +1599,7 @@ int main(int argc, char** argv) {
     prefs.load(prefs_path);
     app.dark_theme = prefs.get_bool("dark_theme", true);
     app.wheel_scrolls = prefs.get_bool("wheel_scrolls", true);
+    app.load_tool_chest(prefs.get_string("tool_chest"));
     app.show_links = prefs.get_bool("show_links", true);
     const int init_w = std::clamp(prefs.get_int("win_w", 1360), 1024, 2560);
     const int init_h = std::clamp(prefs.get_int("win_h", 820), 680, 1600);
@@ -1366,6 +1637,8 @@ int main(int argc, char** argv) {
     app.compare_pick.wake_event = wake_evt;
     app.export_png_pick.wake_event = wake_evt;
     app.export_csv_pick.wake_event = wake_evt;
+    app.export_view_pick.wake_event = wake_evt;
+    app.renders.set_immediate(!screenshot_path.empty());
     app.export_md_pick.wake_event = wake_evt;
     app.extract_save_pick.wake_event = wake_evt;
     app.merge_open_pick.wake_event = wake_evt;
@@ -1381,6 +1654,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     SDL_SetWindowMinimumSize(window, 1024, 680);
+    if (screenshot_path.empty()) hb::ui::restore_window(window, prefs);
     SDL_Renderer* renderer = SDL_CreateRenderer(window, screenshot_path.empty() ? nullptr : "software");
     if (renderer == nullptr) renderer = SDL_CreateRenderer(window, nullptr);
     if (renderer == nullptr) {
@@ -1576,6 +1850,13 @@ int main(int argc, char** argv) {
                                : ("PNG export failed: " + err));
             needs_redraw = true;
         }
+        if (std::string view_p = take_pick(app.export_view_pick); !view_p.empty() && app.doc.is_open()) {
+            std::string err;
+            app.show_toast(hb::pdf::export_view_pdf(app.parts_to_export, fs_path_from_utf8(view_p), &err)
+                               ? ("Exported this view: " + view_p)
+                               : ("Export failed: " + err));
+            needs_redraw = true;
+        }
         if (std::string csv_p = take_pick(app.export_csv_pick); !csv_p.empty()) {
             std::vector<hb::pdf::BookmarkItem> all_bms = app.custom_bookmarks;
             all_bms.insert(all_bms.end(), app.outline_bookmarks.begin(), app.outline_bookmarks.end());
@@ -1616,6 +1897,7 @@ int main(int argc, char** argv) {
             app.open_shortcuts = true;
             needs_redraw = true;
         }
+        app.collect_renders(renderer);
         if (app.doc.is_open()) app.read_title_blocks();
         app.continue_search();
         app.sync_counts();
@@ -1647,7 +1929,13 @@ int main(int argc, char** argv) {
             if ((alt && ImGui::IsKeyPressed(ImGuiKey_RightArrow)) || ImGui::IsMouseClicked(4)) app.step_history(app.places_forward, app.places_back);
         }
         if (!io.WantTextInput && !popup_open && app.doc.is_open()) {
-            if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z) && app.undo()) {
+            if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_C, false)) {
+                app.copy_view();
+                needs_redraw = true;
+            } else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_B, false)) {
+                app.show_sidebar = !app.show_sidebar;
+                needs_redraw = true;
+            } else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z) && app.undo()) {
                 needs_redraw = true;
             } else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y) && app.redo()) {
                 needs_redraw = true;
@@ -1745,8 +2033,13 @@ int main(int argc, char** argv) {
             hb::ui::draw_brand_header("PDF", sub.c_str(), hb::ui::kAccentPdf, app.portable, app.dark_theme);
         }
 
-        // --- Row 1: File, Navigation, Pin/Split/Diff & Pages ---
+        // --- Main bar: files, sheets, zoom, comparing ---
         {
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
+            ToolbarRow bar(needs_redraw);
+            const float bar_w = ImGui::GetContentRegionAvail().x;
+
+            bar.begin("files");
             if (ImGui::Button("Open")) {
                 static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
                 SDL_ShowOpenFileDialog(on_path_picked, &app.open_pick, window, kPdfFilter, 2, nullptr, false);
@@ -1764,51 +2057,94 @@ int main(int argc, char** argv) {
                 ImGui::SetTooltip("Saves markups as standard PDF annotations, editable here and in other PDF editors");
             }
             ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::Button("Flatten")) {
-                static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
-                std::string def = app.doc.path().stem().string() + "_submittal_flat.pdf";
-                SDL_ShowSaveFileDialog(on_path_picked, &app.save_flat_pick, window, kPdfFilter, 2, def.c_str());
-            }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Submittal Mode: burns all markups permanently into page content");
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::Button("Pages")) app.open_pages_modal = true;
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::Button("PNG")) {
-                static constexpr SDL_DialogFileFilter kPngFilter[] = {{"PNG image", "png"}, {"All files", "*"}};
-                std::string def = app.doc.path().stem().string() + "_p" + std::to_string(app.current_page + 1) + ".png";
-                SDL_ShowSaveFileDialog(on_path_picked, &app.export_png_pick, window, kPngFilter, 2, def.c_str());
-            }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Export current sheet with markups as PNG");
-            ImGui::SameLine(0.0f, 4.0f);
-            if (app.compare_doc.is_open()) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.24f, 0.62f, 1.0f));
-                if (ImGui::Button("Close Cmp")) {
-                    app.compare_doc.close();
-                    app.clear_caches();
-                    app.pinned_page = -1;
-                    app.diff_overlay = app.split_view = false;
+            if (ImGui::Button("More")) ImGui::OpenPopup("MoreMenu");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copy or export the view, flatten, edit pages, compare files, settings");
+            if (ImGui::BeginPopup("MoreMenu")) {
+                ImGui::TextDisabled("Copy and export");
+                if (ImGui::MenuItem("Copy this view", "Ctrl+Shift+C")) app.copy_view();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copies what you see, with markups, as a picture to paste elsewhere");
+                if (ImGui::MenuItem("This view as PDF...", nullptr, false, !app.diff_in_view)) app.export_view(window);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("%s", app.diff_in_view ? "Not available for Diff. Copying the view works."
+                                                             : "Saves what you see, with markups, at the size of the sheet.\n"
+                                                               "The rest of the sheet is cropped but stays in the file, hidden.");
                 }
-                ImGui::PopStyleColor();
-            } else {
-                if (ImGui::Button("Compare...")) {
+                if (ImGui::MenuItem("Whole sheet as PNG...")) {
+                    static constexpr SDL_DialogFileFilter kPngFilter[] = {{"PNG image", "png"}, {"All files", "*"}};
+                    std::string def = app.doc.path().stem().string() + "_p" + std::to_string(app.current_page + 1) + ".png";
+                    SDL_ShowSaveFileDialog(on_path_picked, &app.export_png_pick, window, kPngFilter, 2, def.c_str());
+                }
+                if (ImGui::MenuItem("Save flattened copy...")) {
+                    static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
+                    std::string def = app.doc.path().stem().string() + "_submittal_flat.pdf";
+                    SDL_ShowSaveFileDialog(on_path_picked, &app.save_flat_pick, window, kPdfFilter, 2, def.c_str());
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Submittal Mode: burns all markups permanently into page content");
+                ImGui::Separator();
+                ImGui::TextDisabled("Document");
+                if (ImGui::MenuItem("Extract or merge pages...")) app.open_pages_modal = true;
+                if (ImGui::MenuItem("Compare with another PDF...", nullptr, false, !app.compare_doc.is_open())) {
                     static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
                     SDL_ShowOpenFileDialog(on_path_picked, &app.compare_pick, window, kPdfFilter, 2, nullptr, false);
                 }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open an external Rev A/B PDF for Red/Blue Diff");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Shows what changed between two revisions in red and blue");
+                ImGui::Separator();
+                ImGui::TextDisabled("Settings");
+                if (ImGui::MenuItem("Side panel", "Ctrl+B", app.show_sidebar)) app.show_sidebar = !app.show_sidebar;
+                if (ImGui::MenuItem("Mouse wheel scrolls", nullptr, app.wheel_scrolls)) app.wheel_scrolls = !app.wheel_scrolls;
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("On: the wheel scrolls, then turns the page. Ctrl+wheel zooms, Shift+wheel moves sideways.\n"
+                                      "Off: the wheel zooms. Up and Down arrows scroll, then turn the page.");
+                }
+                ImGui::EndPopup();
             }
-            hb::ui::same_line_wrap(76.0f, 4.0f);
-            if (ImGui::Button(app.show_sidebar ? "Panel" : "Show Panel")) app.show_sidebar = !app.show_sidebar;
-            hb::ui::same_line_wrap(210.0f, 8.0f);
-            if (ImGui::Button("<")) app.go_to_page(app.current_page - 1);
-            ImGui::SameLine(0.0f, 3.0f);
-            ImGui::SetNextItemWidth(44.0f);
-            if (ImGui::InputInt("##pg", &app.page_jump_input, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue)) {
+            ImGui::EndDisabled();
+            bar.end();
+
+            ImGui::BeginDisabled(!app.doc.is_open());
+            // The sheet list takes the room the other groups leave.
+            static float list_w = 200.0f;
+            const float nav_rest = std::max(0.0f, ToolbarRow::width_of("sheets") - list_w);
+            const float others = ToolbarRow::width_of("files") + ToolbarRow::width_of("zoom") + nav_rest + ToolbarRow::kGap * 2.0f + 2.0f;
+            const float beside = ToolbarRow::width_of("compare") + ToolbarRow::kGap;
+            float room = bar_w - others - beside;
+            if (room < 130.0f) room = bar_w - others; // the last group goes to the next line
+
+            bar.begin("sheets");
+            list_w = std::floor(std::clamp(room, 130.0f, 420.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, hb::ui::kHazardAmber);
+            ImGui::PushFont(hb::ui::fonts().bold);
+            ImGui::BeginDisabled(app.current_page <= 0);
+            if (ImGui::Button("<##previous", ImVec2(40.0f, 0.0f))) app.go_to_page(app.current_page - 1);
+            ImGui::EndDisabled();
+            const bool on_previous = ImGui::IsItemHovered();
+            ImGui::SameLine(0.0f, 4.0f);
+            ImGui::SetNextItemWidth(ImGui::CalcTextSize("0000").x + 22.0f);
+            if (ImGui::InputInt("##pg", &app.page_jump_input, 0, 0,
+                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll)) {
                 app.go_to_page(app.page_jump_input - 1);
             }
-            ImGui::SameLine(0.0f, 3.0f);
-            ImGui::TextDisabled("/ %d", app.doc.page_count());
-            ImGui::SameLine(0.0f, 3.0f);
-            if (ImGui::Button(">")) app.go_to_page(app.current_page + 1);
+            const bool on_number = ImGui::IsItemHovered();
+            ImGui::SameLine(0.0f, 5.0f);
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("/ %d", app.doc.page_count());
+            ImGui::SameLine(0.0f, 5.0f);
+            ImGui::BeginDisabled(app.current_page + 1 >= app.doc.page_count());
+            if (ImGui::Button(">##next", ImVec2(40.0f, 0.0f))) app.go_to_page(app.current_page + 1);
+            ImGui::EndDisabled();
+            const bool on_next = ImGui::IsItemHovered();
+            ImGui::PopFont();
+            if (on_previous) ImGui::SetTooltip("Previous sheet (Left arrow or Page Up)");
+            if (on_number) ImGui::SetTooltip("Type a page number and press Enter");
+            if (on_next) ImGui::SetTooltip("Next sheet (Right arrow or Page Down)");
+            ImGui::SameLine(0.0f, 4.0f);
+            if (app.doc.is_open()) {
+                int chosen = app.current_page;
+                if (app.sheet_picker("##sheet_list", chosen, list_w, false)) app.go_to_page(chosen);
+            } else {
+                ImGui::Button("No sheets yet", ImVec2(list_w, 0.0f));
+            }
+            ImGui::PopStyleColor();
             ImGui::SameLine(0.0f, 4.0f);
             ImGui::BeginDisabled(app.places_back.empty());
             if (ImGui::Button("Back")) app.step_history(app.places_back, app.places_forward);
@@ -1816,77 +2152,9 @@ int main(int argc, char** argv) {
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                 ImGui::SetTooltip("Return to where you were before the last jump (Alt+Left). Alt+Right goes forward again.");
             }
-            ImGui::SameLine(0.0f, 6.0f);
+            bar.end();
 
-            // Pin / Freeze / Flip / Split / Diff controls
-            auto side_by_side_button = [&] {
-                const bool on = app.split_view;
-                if (on) {
-                    ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
-                }
-                if (ImGui::Button("Side by Side")) {
-                    app.split_view = !on;
-                    app.request_fit_page = true;
-                    if (!on) {
-                        app.diff_overlay = false;
-                        if (app.pinned_page < 0) {
-                            app.pinned_page = app.current_page;
-                            app.split_auto_pin = true;
-                        }
-                        app.show_toast("Choose each sheet from the list above it, or right-click a sheet in the panel.", 8.0);
-                        app.open_right_picker = app.pinned_page == app.current_page && !app.compare_doc.is_open();
-                    } else if (app.split_auto_pin && !app.compare_doc.is_open()) {
-                        app.pinned_page = -1;
-                        app.split_auto_pin = false;
-                    }
-                }
-                if (on) ImGui::PopStyleColor(2);
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show two sheets next to each other.\nYou can also right-click a sheet in Bookmarks, Search or Thumbs.");
-            };
-            hb::ui::same_line_wrap(app.pinned_page < 0 ? 170.0f : 280.0f, 6.0f);
-            if (app.pinned_page < 0) {
-                if (ImGui::Button("Pin Page")) {
-                    app.pinned_page = app.current_page;
-                    app.pinned_zoom = app.zoom;
-                    app.pinned_pan_x = app.pan_x;
-                    app.pinned_pan_y = app.pan_y;
-                    app.show_toast("Pinned Page " + std::to_string(app.pinned_page + 1) +
-                                   " - go to another page, then use Flip, Side by Side or Diff.");
-                }
-                ImGui::SameLine(0.0f, 4.0f);
-                side_by_side_button();
-            } else {
-                char pin_lbl[32];
-                std::snprintf(pin_lbl, sizeof(pin_lbl), "Unpin P.%d", app.pinned_page + 1);
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.62f, 0.34f, 0.12f, 1.0f));
-                if (ImGui::Button(pin_lbl)) {
-                    app.pinned_page = -1;
-                    app.split_auto_pin = false;
-                    app.split_view = false;
-                    app.diff_overlay = false;
-                }
-                ImGui::PopStyleColor();
-                ImGui::SameLine(0.0f, 4.0f);
-                if (ImGui::Button("Flip")) app.flip_with_pinned();
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Quickly swap active and pinned pages (Tab key)");
-                ImGui::SameLine(0.0f, 4.0f);
-                side_by_side_button();
-                ImGui::SameLine(0.0f, 4.0f);
-                if (app.diff_overlay) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.22f, 0.26f, 1.0f));
-                if (ImGui::Button("Diff")) {
-                    app.diff_overlay = !app.diff_overlay;
-                    if (app.diff_overlay) app.split_view = false;
-                    app.request_fit_page = true;
-                }
-                if (app.diff_overlay) ImGui::PopStyleColor();
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Red = Pinned sheet only · Blue = Active sheet only");
-            }
-
-            hb::ui::same_line_wrap(400.0f, 8.0f);
-            if (ImGui::Button("Rot")) { app.rotation = (app.rotation + 1) % 4; app.request_fit_page = true; }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rotate the view (does not change the file)");
-            ImGui::SameLine(0.0f, 8.0f);
+            bar.begin("zoom");
             if (ImGui::Button("-##zoom_out")) app.choose_zoom(app.zoom * 0.8f);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Zoom out (Ctrl+-)");
             ImGui::SameLine(0.0f, 3.0f);
@@ -1937,17 +2205,87 @@ int main(int argc, char** argv) {
             if (view_btn("Fit Width", app.fit_mode == hb::pdf::FitMode::Width, "Fill the window width (Ctrl+2)")) app.request_fit_width = true;
             if (view_btn("Zoom Area", app.tool == ToolMode::ZoomArea,
                          "Drag a box to fill the window with it, or click to zoom in (Z)")) app.toggle_zoom_area();
-            hb::ui::same_line_wrap(92.0f, 8.0f);
-            if (ImGui::Button(app.wheel_scrolls ? "Wheel: Scroll###wheel" : "Wheel: Zoom###wheel")) {
-                app.wheel_scrolls = !app.wheel_scrolls;
+            ImGui::SameLine(0.0f, 3.0f);
+            if (ImGui::Button("Rotate")) { app.rotation = (app.rotation + 1) % 4; app.request_fit_page = true; }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rotate the view (does not change the file)");
+            bar.end();
+
+            auto side_by_side_button = [&] {
+                const bool on = app.split_view;
+                if (on) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
+                }
+                if (ImGui::Button("Side by Side")) {
+                    app.split_view = !on;
+                    app.request_fit_page = true;
+                    if (!on) {
+                        app.diff_overlay = false;
+                        if (app.pinned_page < 0) {
+                            app.pinned_page = app.current_page;
+                            app.split_auto_pin = true;
+                        }
+                        app.show_toast("Choose each sheet from the list above it, or right-click a sheet in the panel.", 8.0);
+                        app.open_right_picker = app.pinned_page == app.current_page && !app.compare_doc.is_open();
+                    } else if (app.split_auto_pin && !app.compare_doc.is_open()) {
+                        app.pinned_page = -1;
+                        app.split_auto_pin = false;
+                    }
+                }
+                if (on) ImGui::PopStyleColor(2);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show two sheets next to each other.\nYou can also right-click a sheet in Bookmarks, Search or Thumbs.");
+            };
+            bar.begin("compare");
+            side_by_side_button();
+            ImGui::SameLine(0.0f, 4.0f);
+            if (app.pinned_page < 0) {
+                if (ImGui::Button("Pin Page")) {
+                    app.pinned_page = app.current_page;
+                    app.pinned_zoom = app.zoom;
+                    app.pinned_pan_x = app.pan_x;
+                    app.pinned_pan_y = app.pan_y;
+                    app.show_toast("Pinned Page " + std::to_string(app.pinned_page + 1) +
+                                   " - go to another page, then use Flip, Side by Side or Diff.");
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keep this sheet at hand, then go to another one to flip between them or compare them");
+            } else {
+                char pin_lbl[32];
+                std::snprintf(pin_lbl, sizeof(pin_lbl), "Unpin P.%d", app.pinned_page + 1);
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.62f, 0.34f, 0.12f, 1.0f));
+                if (ImGui::Button(pin_lbl)) {
+                    app.pinned_page = -1;
+                    app.split_auto_pin = false;
+                    app.split_view = false;
+                    app.diff_overlay = false;
+                }
+                ImGui::PopStyleColor();
+                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::Button("Flip")) app.flip_with_pinned();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Quickly swap active and pinned pages (Tab key)");
+                ImGui::SameLine(0.0f, 4.0f);
+                if (app.diff_overlay) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.22f, 0.26f, 1.0f));
+                if (ImGui::Button("Diff")) {
+                    app.diff_overlay = !app.diff_overlay;
+                    if (app.diff_overlay) app.split_view = false;
+                    app.request_fit_page = true;
+                }
+                if (app.diff_overlay) ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Red = Pinned sheet only · Blue = Active sheet only");
             }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("%s", app.wheel_scrolls
-                    ? "The mouse wheel scrolls, then turns the page. Ctrl+wheel zooms, Shift+wheel moves sideways.\nClick to make the wheel zoom."
-                    : "The mouse wheel zooms. Up and Down arrows scroll, then turn the page.\nClick to make the wheel scroll.");
+            if (app.compare_doc.is_open()) {
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.58f, 0.24f, 0.62f, 1.0f));
+                if (ImGui::Button("Close Comparison")) {
+                    app.compare_doc.close();
+                    app.clear_caches();
+                    app.pinned_page = -1;
+                    app.diff_overlay = app.split_view = false;
+                }
+                ImGui::PopStyleColor();
             }
+            bar.end();
             if (app.disk_changed_banner) {
-                hb::ui::same_line_wrap(90.0f, 8.0f);
+                bar.begin("reload");
                 ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
                 if (ImGui::Button("Reload")) {
@@ -1964,13 +2302,21 @@ int main(int argc, char** argv) {
                 }
                 ImGui::PopStyleColor(2);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("File changed on disk - reload while keeping page/zoom/markups");
+                bar.end();
             }
             ImGui::EndDisabled();
+            ImGui::PopStyleVar();
         }
+        ImGui::Separator();
 
-        // --- Row 2: Construction Markup Toolbar ---
+        // --- Tools, by type ---
         {
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 3.0f)); // as compact_button()
+            ToolbarRow tools(needs_redraw);
+            bool first = true; // in its group
             auto tool_btn = [&](const char* label, ToolMode m, const char* tip) {
+                if (!first) ImGui::SameLine(0.0f, 3.0f);
+                first = false;
                 const bool active = (app.tool == m);
                 if (active) {
                     ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kAccentPdf);
@@ -1979,19 +2325,36 @@ int main(int argc, char** argv) {
                 if (hb::ui::compact_button(label)) app.tool = m;
                 if (active) ImGui::PopStyleColor(2);
                 if (ImGui::IsItemHovered() && tip != nullptr) ImGui::SetTooltip("%s", tip);
-                hb::ui::same_line_wrap(56.0f, 3.0f);
             };
-
+            tools.begin("move");
             tool_btn("Pan", ToolMode::Pan, "Drag to pan");
             tool_btn("Select", ToolMode::Select, "Select, move, or resize pasted sections & markups");
-            tool_btn("Copy", ToolMode::CopySection, "Drag box to copy a high-DPI section snapshot");
-            tool_btn("Copy Txt", ToolMode::CopyText, "Drag box to copy selectable text to clipboard");
+            ImGui::SameLine(0.0f, 3.0f);
+            const bool links_on = app.show_links;
+            if (links_on) {
+                ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
+            }
+            if (hb::ui::compact_button("Links")) app.show_links = !app.show_links;
+            if (links_on) ImGui::PopStyleColor(2);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Mark references to other sheets, such as 3/M5.01.\nClick one with Pan or Select to open that sheet.");
+            }
+            tools.end();
+            tools.begin("copy");
+            first = true;
+            tool_btn("Copy Area", ToolMode::CopySection, "Drag box to copy a high-DPI section snapshot");
+            tool_btn("Copy Text", ToolMode::CopyText, "Drag box to copy selectable text to clipboard");
             ImGui::BeginDisabled(app.clip_bitmap.empty());
-            tool_btn(app.clip_bitmap.empty() ? "Paste" : "Paste *", ToolMode::PasteSection,
-                     "Click on any page (or Ctrl+V) to paste copied section");
+            tool_btn("Paste", ToolMode::PasteSection, "Click on any page (or Ctrl+V) to paste copied section");
             ImGui::EndDisabled();
+            tools.end();
+            tools.begin("notes");
+            first = true;
             tool_btn("Text", ToolMode::AddText, "Add editable text box");
             tool_btn("Comment", ToolMode::Comment, "Drop sticky-note comment");
+            tool_btn("Callout", ToolMode::Callout, "Drag leader arrow & enter callout note");
+            ImGui::SameLine(0.0f, 3.0f);
             if (hb::ui::compact_button("Stamp")) ImGui::OpenPopup("QuickStampsPopup");
             if (ImGui::BeginPopup("QuickStampsPopup")) {
                 static constexpr const char* kStamps[] = {
@@ -2024,32 +2387,22 @@ int main(int argc, char** argv) {
                 }
                 ImGui::EndPopup();
             }
-            ImGui::SameLine(0.0f, 3.0f);
+            tools.end();
+            tools.begin("shapes");
+            first = true;
             tool_btn("Highlight", ToolMode::Highlight, "Drag translucent highlight");
-            tool_btn("Box", ToolMode::Box, "Draw redline box");
             tool_btn("Cloud", ToolMode::Cloud, "Draw scalloped revision cloud");
+            tool_btn("Box", ToolMode::Box, "Draw redline box");
             tool_btn("Arrow", ToolMode::Arrow, "Draw callout arrow (hold Shift for 45-deg snap)");
-            tool_btn("Callout", ToolMode::Callout, "Drag leader arrow & enter callout note");
-            tool_btn("Ink", ToolMode::Freehand, "Freehand redline pen");
+            tool_btn("Pen", ToolMode::Freehand, "Freehand redline pen");
+            tools.end();
+            tools.begin("measuring");
+            first = true;
             tool_btn("Measure", ToolMode::Measure, "Drag to measure (hold Shift for 45-deg snap)");
             tool_btn("Area", ToolMode::Area, "Click polygon vertices, right-click or Enter to finish Area/Perimeter");
-            tool_btn("Count", ToolMode::Count, "Click to drop numbered takeoff pins. Name counts and start new ones on the row below");
+            tool_btn("Count", ToolMode::Count, "Click to drop numbered takeoff pins. Name counts and start new ones at the end of the toolbar");
             tool_btn("Calibrate", ToolMode::Calibrate, "Drag across a known dimension to calibrate scale");
-            hb::ui::same_line_wrap(56.0f, 10.0f);
-            const bool links_on = app.show_links;
-            if (links_on) {
-                ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
-            }
-            if (hb::ui::compact_button("Links")) app.show_links = !app.show_links;
-            if (links_on) ImGui::PopStyleColor(2);
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Mark references to other sheets, such as 3/M5.01.\nClick one with Pan or Select to open that sheet.");
-            }
-            ImGui::SameLine();
-            // Row 3: Scale, Color Swatches, Stroke/Font Size & Undo/Redo/Del
-            ImGui::NewLine();
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 2.0f);
+            ImGui::SameLine(0.0f, 3.0f);
             static constexpr const char* kScaleNames[] = {"1/8\"=1'", "1/4\"=1'", "1/2\"=1'", "1\"=10'", "1\"=20'", "1:50", "1:100"};
             static constexpr float kScalePts[] = {9.0f, 18.0f, 36.0f, 7.2f, 3.6f, 56.6929f, 28.3465f};
             static constexpr bool kScaleMetric[] = {false, false, false, false, false, true, true};
@@ -2059,16 +2412,16 @@ int main(int argc, char** argv) {
                 app.measure_metric = kScaleMetric[app.scale_preset_idx];
                 app.show_toast(std::string("Scale set to ") + kScaleNames[app.scale_preset_idx]);
             }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Preset architectural / engineering scale");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drawing scale used for measuring. Use Calibrate if the scale is not listed.");
+            tools.end();
 
-            hb::ui::same_line_wrap(140.0f, 6.0f);
-            ImGui::TextDisabled("|");
-            ImGui::SameLine(0.0f, 6.0f);
+            // Colour, size and history
+            tools.begin("style");
             for (int ci = 0; ci < static_cast<int>(std::size(kPalette)); ++ci) {
                 ImGui::PushID(ci);
                 const bool sel = (app.color_idx == ci);
                 const ImVec4 col = ImGui::ColorConvertU32ToFloat4(rgba_to_imu32(kPalette[ci].rgba));
-                if (ImGui::ColorButton(kPalette[ci].name, col, ImGuiColorEditFlags_NoTooltip, ImVec2(17, 17))) {
+                if (ImGui::ColorButton(kPalette[ci].name, col, ImGuiColorEditFlags_NoTooltip, ImVec2(ImGui::GetFrameHeight(), ImGui::GetFrameHeight()))) {
                     app.color_idx = ci;
                     if (auto* c = app.find_count(app.active_count); c != nullptr && app.tool == ToolMode::Count) {
                         if (c->total > 0) {
@@ -2088,17 +2441,15 @@ int main(int argc, char** argv) {
                 ImGui::PopID();
                 ImGui::SameLine(0.0f, 3.0f);
             }
-
-            hb::ui::same_line_wrap(245.0f, 6.0f);
-            ImGui::TextDisabled("|");
-            ImGui::SameLine(0.0f, 5.0f);
+            ImGui::SameLine(0.0f, 8.0f);
             ImGui::SetNextItemWidth(96.0f); // widened so thumb never overlaps label text
             if (app.tool == ToolMode::AddText) {
                 ImGui::SliderFloat("##fs", &app.font_size, 8.0f, 48.0f, "%.0f pt");
             } else {
                 ImGui::SliderFloat("##sw", &app.stroke_width, 1.0f, 12.0f, "%.1f px");
             }
-            ImGui::SameLine(0.0f, 6.0f);
+            tools.end();
+            tools.begin("history");
             ImGui::BeginDisabled(app.undo_stack.empty());
             if (hb::ui::compact_button("Undo")) app.undo();
             ImGui::EndDisabled();
@@ -2108,44 +2459,99 @@ int main(int argc, char** argv) {
             ImGui::EndDisabled();
             ImGui::SameLine(0.0f, 3.0f);
             ImGui::BeginDisabled(app.selected_markup_id == 0);
-            if (hb::ui::compact_button("Del")) app.erase_markup(app.selected_markup_id);
+            if (hb::ui::compact_button("Delete")) app.erase_markup(app.selected_markup_id);
             ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, 6.0f);
+            tools.end();
+            tools.begin("chest");
             if (hb::ui::compact_button("Tool Chest")) ImGui::OpenPopup("ToolChestPopup");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Your ready-made markups: a tool with its color and size, in one click");
             if (ImGui::BeginPopup("ToolChestPopup")) {
-                ImGui::TextDisabled("AEC Markup Presets");
-                ImGui::Separator();
-                for (std::size_t pi = 0; pi < app.tool_chest.size(); ++pi) {
-                    const auto& pr = app.tool_chest[pi];
-                    ImGui::PushID(static_cast<int>(pi));
-                    if (ImGui::Selectable(pr.name.c_str())) {
-                        app.tool = static_cast<ToolMode>(pr.tool_mode);
-                        app.color_idx = std::clamp(pr.color_idx, 0, static_cast<int>(std::size(kPalette)) - 1);
-                        app.stroke_width = pr.stroke_width;
-                        app.font_size = pr.font_size;
-                        app.show_toast("Preset: " + pr.name);
-                        ImGui::CloseCurrentPopup();
+                auto swatch = [](const char* id, int color) {
+                    const float size = ImGui::GetTextLineHeight();
+                    ImGui::ColorButton(id, ImGui::ColorConvertU32ToFloat4(rgba_to_imu32(kPalette[color].rgba)),
+                                       ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoInputs, ImVec2(size, size));
+                };
+                bool changed = false;
+                int remove = -1;
+                if (ImGui::BeginTable("##presets", 4, ImGuiTableFlags_SizingFixedFit)) {
+                    ImGui::TableSetupColumn("##color");
+                    ImGui::TableSetupColumn("##name", ImGuiTableColumnFlags_WidthFixed, 190.0f);
+                    ImGui::TableSetupColumn("##tool", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+                    ImGui::TableSetupColumn("##remove");
+                    for (int pi = 0; pi < static_cast<int>(app.tool_chest.size()); ++pi) {
+                        const auto& pr = app.tool_chest[static_cast<std::size_t>(pi)];
+                        ImGui::PushID(pi);
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        swatch("##c", pr.color_idx);
+                        ImGui::TableNextColumn();
+                        if (ImGui::Selectable(pr.name.c_str(), false, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
+                            app.tool = static_cast<ToolMode>(pr.tool_mode);
+                            app.color_idx = pr.color_idx;
+                            app.stroke_width = pr.stroke_width;
+                            app.font_size = pr.font_size;
+                            app.show_toast(pr.name + ": " + PdfAppState::preset_tool_name(pr.tool_mode) + " tool is ready to use");
+                        }
+                        ImGui::TableNextColumn();
+                        ImGui::TextDisabled("%s", PdfAppState::preset_tool_name(pr.tool_mode));
+                        ImGui::TableNextColumn();
+                        if (ImGui::SmallButton("x")) remove = pi;
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove from the Tool Chest");
+                        ImGui::PopID();
                     }
-                    ImGui::PopID();
+                    ImGui::EndTable();
+                }
+                if (app.tool_chest.empty()) ImGui::TextDisabled("Nothing here yet.");
+                if (remove >= 0) {
+                    app.tool_chest.erase(app.tool_chest.begin() + remove);
+                    changed = true;
                 }
                 ImGui::Separator();
-                ImGui::SetNextItemWidth(160.0f);
-                ImGui::InputTextWithHint("##new_preset", "Preset name...", app.new_preset_buf, sizeof(app.new_preset_buf));
-                ImGui::SameLine();
-                if (hb::ui::compact_button("+ Save") && app.new_preset_buf[0] != '\0') {
-                    app.tool_chest.push_back(PdfAppState::ToolPreset{
-                        app.new_preset_buf, static_cast<int>(app.tool), app.color_idx, app.stroke_width, app.font_size});
-                    app.new_preset_buf[0] = '\0';
+                if (const char* current = PdfAppState::preset_tool_name(static_cast<int>(app.tool)); current != nullptr) {
+                    ImGui::TextDisabled("Add what you are using now:");
+                    ImGui::SameLine();
+                    swatch("##now", app.color_idx);
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(current);
+                    ImGui::SetNextItemWidth(230.0f);
+                    bool add = ImGui::InputTextWithHint("##new_preset", "Name it, e.g. Duct conflict", app.new_preset_buf,
+                                                        sizeof(app.new_preset_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(app.new_preset_buf[0] == '\0');
+                    add |= hb::ui::compact_button("Add");
+                    ImGui::EndDisabled();
+                    if (add && app.new_preset_buf[0] != '\0') {
+                        app.tool_chest.push_back(PdfAppState::ToolPreset{
+                            app.new_preset_buf, static_cast<int>(app.tool), app.color_idx, app.stroke_width, app.font_size});
+                        app.new_preset_buf[0] = '\0';
+                        changed = true;
+                    }
+                } else {
+                    ImGui::TextDisabled("To add your own, first choose a markup tool,\nits color and size, then come back here.");
+                }
+                if (hb::ui::compact_button("Restore the supplied set")) {
+                    for (auto& t : PdfAppState::default_tool_chest()) {
+                        const bool have = std::any_of(app.tool_chest.begin(), app.tool_chest.end(),
+                                                      [&](const auto& known) { return known.name == t.name; });
+                        if (!have) app.tool_chest.push_back(std::move(t));
+                    }
+                    changed = true;
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Brings back removed ones and keeps your own");
+                if (changed && screenshot_path.empty()) {
+                    prefs.set_string("tool_chest", app.tool_chest_text());
+                    prefs.save(prefs_path);
                 }
                 ImGui::EndPopup();
             }
+            tools.end();
             if (app.tool == ToolMode::Count) {
                 auto use_color = [&](std::uint32_t rgba) {
                     for (int ci = 0; ci < static_cast<int>(std::size(kPalette)); ++ci) {
                         if (kPalette[ci].rgba == rgba) app.color_idx = ci;
                     }
                 };
-                hb::ui::same_line_wrap(400.0f, 12.0f);
+                tools.begin("counts");
                 auto* active = app.find_count(app.active_count);
                 char preview[128];
                 if (active != nullptr) std::snprintf(preview, sizeof(preview), "%s: %d", active->name.c_str(), active->total);
@@ -2208,7 +2614,9 @@ int main(int argc, char** argv) {
                     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup(); // keeps the suggested name
                     ImGui::EndPopup();
                 }
+                tools.end();
             }
+            ImGui::PopStyleVar();
         }
         ImGui::Separator();
 
@@ -2452,7 +2860,7 @@ int main(int argc, char** argv) {
                     } else {
                         const int total = app.doc.page_count();
                         ImGui::BeginChild("##thumb_list", ImVec2(0.0f, std::max(200.0f, ImGui::GetContentRegionAvail().y)));
-                        app.thumbs_pending = false;
+                        bool asked = false;
                         const bool just_shown = app.thumbs_last_frame < ImGui::GetFrameCount() - 1;
                         app.thumbs_last_frame = ImGui::GetFrameCount();
                         const float draw_w = std::min(210.0f, std::max(80.0f, ImGui::GetContentRegionAvail().x - 12.0f));
@@ -2465,15 +2873,10 @@ int main(int argc, char** argv) {
                             ImGui::PushID(4000 + pi);
                             const bool is_cur = (pi == app.current_page);
                             auto it = app.thumb_textures.find(pi);
-                            if (it == app.thumb_textures.end() && ImGui::IsRectVisible(box)) {
-                                if (app.thumbs_pending) { // one drawing per frame keeps the window responsive
-                                    app.thumbs_more = true;
-                                } else {
-                                    const float sc = std::clamp(210.0f / std::max(1.0f, pw), 0.02f, 0.5f);
-                                    const auto bmp = app.doc.render_page(pi, sc, 0);
-                                    it = app.thumb_textures.emplace(pi, bmp.empty() ? nullptr : create_texture_from_bitmap(renderer, bmp)).first;
-                                    app.thumbs_pending = true;
-                                }
+                            if (it == app.thumb_textures.end() && !asked && ImGui::IsRectVisible(box)) {
+                                // One at a time, always for what is in view now; the next follows when it is done.
+                                app.renders.request(hb::pdf::RenderSlot::Thumb, {&app.doc, pi, 0, std::clamp(210.0f / std::max(1.0f, pw), 0.02f, 0.5f)});
+                                asked = true;
                             }
                             bool clicked = false;
                             if (it != app.thumb_textures.end() && it->second != nullptr) {
@@ -2492,7 +2895,7 @@ int main(int argc, char** argv) {
                             ImGui::Spacing();
                             ImGui::PopID();
                         }
-                        app.thumbs_pending = std::exchange(app.thumbs_more, false);
+                        if (!asked) app.renders.cancel(hb::pdf::RenderSlot::Thumb);
                         ImGui::EndChild();
                     }
                     ImGui::EndTabItem();
@@ -2515,6 +2918,8 @@ int main(int argc, char** argv) {
         const int ref_page = app.compare_doc.is_open()
                                  ? std::min(app.current_page, std::max(0, app.compare_doc.page_count() - 1))
                                  : app.pinned_page;
+        app.parts_in_view.clear();
+        app.diff_in_view = show_diff;
         if (show_split) {
             ImGui::BeginChild("PinnedPane", ImVec2(active_pane_w, body_h), true,
                               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -2559,13 +2964,28 @@ int main(int argc, char** argv) {
                 app.pinned_pan_x = pv.pan_x;
                 app.pinned_pan_y = pv.pan_y;
             }
-            // The mouse works on this side too.
+            // The mouse works on this side too: the wheel, dragging and Zoom Area.
             ImGui::InvisibleButton("##left_hit", ImVec2(std::max(1.0f, p_csz.x), std::max(1.0f, p_csz.y)),
                                    ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
+            if (app.tool == ToolMode::ZoomArea && ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                app.dragging_left_zoom = true;
+                app.zoom_drag_start = ImVec2(io.MousePos.x - p_cpos.x, io.MousePos.y - p_cpos.y);
+            }
+            const bool zooming_area = app.dragging_left_zoom;
             {
                 hb::pdf::ViewState v = app.sync_split_pan ? app.view()
                                                           : hb::pdf::ViewState{app.pinned_zoom, app.pinned_pan_x, app.pinned_pan_y};
-                if (ImGui::IsItemActive()) {
+                if (zooming_area) {
+                    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                        const float ex = io.MousePos.x - p_cpos.x, ey = io.MousePos.y - p_cpos.y;
+                        const ImVec2 from = app.zoom_drag_start;
+                        const bool click = std::fabs(ex - from.x) < 6.0f && std::fabs(ey - from.y) < 6.0f;
+                        v = click ? hb::pdf::zoom_about(v, v.zoom * 2.0f, ex, ey)
+                                  : hb::pdf::zoom_to_area(v, from.x, from.y, ex, ey, p_csz.x, p_csz.y);
+                        if (app.sync_split_pan) app.fit_mode = hb::pdf::FitMode::None;
+                        app.toggle_zoom_area(); // back to the tool that was in use
+                    }
+                } else if (ImGui::IsItemActive()) {
                     v.pan_x += io.MouseDelta.x;
                     v.pan_y += io.MouseDelta.y;
                 }
@@ -2595,10 +3015,6 @@ int main(int argc, char** argv) {
             const float uzoom = app.sync_split_pan ? app.zoom : app.pinned_zoom;
             const float upx = app.sync_split_pan ? app.pan_x : app.pinned_pan_x;
             const float upy = app.sync_split_pan ? app.pan_y : app.pinned_pan_y;
-            const float pinned_render_zoom = std::min(uzoom, hb::pdf::PdfDocument::kMaxPagePixels /
-                                                                 std::max(1.0f, std::max(pdw, pdh)));
-            const int pzb = static_cast<int>(std::round(pinned_render_zoom * 100.0f));
-
             const hb::pdf::ViewState left_view{uzoom, upx, upy};
             if (left_view.zoom != app.pinned_last_view.zoom || left_view.pan_x != app.pinned_last_view.pan_x ||
                 left_view.pan_y != app.pinned_last_view.pan_y) {
@@ -2607,33 +3023,18 @@ int main(int argc, char** argv) {
             }
             const bool left_settled = !screenshot_path.empty() || ImGui::GetTime() - app.pinned_view_change > 0.12;
             app.pinned_settling = !left_settled;
-            const int left_off = std::abs(app.p_cached_zoom_bucket - pzb);
-            if (app.pinned_tex == nullptr || app.p_cached_page != ref_page || app.p_cached_rot != app.rotation ||
-                left_off >= 10 || (left_off > 0 && left_settled)) {
-                if (app.pinned_tex != nullptr) SDL_DestroyTexture(app.pinned_tex);
-                app.pinned_tex = create_texture_from_bitmap(renderer, ref_doc.render_page(ref_page, pinned_render_zoom, app.rotation));
-                app.p_cached_page = ref_page;
-                app.p_cached_rot = app.rotation;
-                app.p_cached_zoom_bucket = pzb;
-            }
-
             const ImVec2 po(p_cpos.x + upx, p_cpos.y + upy);
             const ImVec2 pe(po.x + pdw * uzoom, po.y + pdh * uzoom);
             ImDrawList* pdl = ImGui::GetWindowDrawList();
             const ImVec2 left_end(ImGui::GetWindowPos().x + ImGui::GetWindowSize().x, ImGui::GetWindowPos().y + ImGui::GetWindowSize().y);
             pdl->PushClipRect(ImVec2(ImGui::GetWindowPos().x, p_cpos.y), left_end, true); // keeps the sheet off the controls
-            if (app.pinned_tex != nullptr) {
-                pdl->AddImage(reinterpret_cast<ImTextureID>(app.pinned_tex), po, pe);
-            }
-            if (uzoom > pinned_render_zoom * 1.02f) {
-                if (left_settled) app.pinned_sharp.update(renderer, ref_doc, ref_page, app.rotation, left_view, pdw, pdh, p_csz);
-                app.pinned_sharp.draw(pdl, ref_page, app.rotation, po, uzoom, IM_COL32_WHITE);
-            }
+            app.draw_sheet(pdl, ref_doc, ref_page, pdw, pdh, po, left_view, p_csz, left_settled, true);
+            app.note_view(ref_doc, ref_page, app.pinned_w_pts, app.pinned_h_pts, po, uzoom, p_cpos, p_csz);
             pdl->AddRect(po, pe, IM_COL32(245, 158, 11, 200), 0.0f, 0, 2.0f);
             if (!app.compare_doc.is_open()) {
                 const auto* link = app.draw_links(pdl, ref_page, app.pinned_w_pts, app.pinned_h_pts, po, uzoom, ImGui::IsItemHovered());
                 app.link_menu(link);
-                if (link != nullptr && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16.0f) {
+                if (link != nullptr && !zooming_area && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[0] < 16.0f) {
                     app.pinned_page = link->target_page;
                 }
                 for (const auto& m : app.markups) {
@@ -2641,6 +3042,13 @@ int main(int argc, char** argv) {
                         draw_markup_on_canvas(app, renderer, pdl, m, false, app.pinned_w_pts, app.pinned_h_pts, po, uzoom, app.rotation);
                     }
                 }
+            }
+            if (app.dragging_left_zoom) {
+                const ImVec2 from(p_cpos.x + app.zoom_drag_start.x, p_cpos.y + app.zoom_drag_start.y);
+                const ImVec2 mn(std::min(from.x, io.MousePos.x), std::min(from.y, io.MousePos.y));
+                const ImVec2 mx(std::max(from.x, io.MousePos.x), std::max(from.y, io.MousePos.y));
+                pdl->AddRectFilled(mn, mx, IM_COL32(59, 130, 246, 40));
+                pdl->AddRect(mn, mx, IM_COL32(37, 99, 235, 255), 0.0f, 0, 2.0f);
             }
             pdl->PopClipRect();
             ImGui::EndChild();
@@ -2762,57 +3170,13 @@ int main(int argc, char** argv) {
                 // The whole-page image has a size limit, so past that zoom it need not be redrawn.
                 const float page_zoom = std::min(app.zoom, hb::pdf::PdfDocument::kMaxPagePixels /
                                                                std::max(1.0f, std::max(disp_w_pts, disp_h_pts)));
-                const int zoom_bucket = static_cast<int>(std::round(page_zoom * 100.0f));
-                auto stale = [&](int cached_bucket) {
-                    const int d = std::abs(cached_bucket - zoom_bucket);
-                    return d >= 10 || (d > 0 && settled);
-                };
-                SDL_Texture* active_tex = nullptr;
+                bool diff_ready = false;
                 if (show_diff) {
-                    if (app.diff_tex == nullptr || app.d_cached_a != app.pinned_page ||
-                        app.d_cached_b != app.current_page || app.d_cached_rot != app.rotation ||
-                        stale(app.d_cached_zoom_bucket)) {
-                        if (app.diff_tex != nullptr) SDL_DestroyTexture(app.diff_tex);
-                        const auto ba = ref_doc.render_page(ref_page, page_zoom, app.rotation);
-                        const auto bb = app.doc.render_page(app.current_page, page_zoom, app.rotation);
-                        app.diff_tex = create_texture_from_bitmap(renderer, hb::pdf::compute_visual_diff(ba, bb));
-                        app.d_cached_a = app.pinned_page;
-                        app.d_cached_b = app.current_page;
-                        app.d_cached_rot = app.rotation;
-                        app.d_cached_zoom_bucket = zoom_bucket;
-                    }
-                    active_tex = app.diff_tex;
-                } else {
-                    if (app.page_tex == nullptr || app.cached_page != app.current_page ||
-                        app.cached_rot != app.rotation || stale(app.cached_zoom_bucket)) {
-                        if (app.page_tex != nullptr) SDL_DestroyTexture(app.page_tex);
-                        hb::pdf::PageBitmap ready_bmp;
-                        {
-                            std::lock_guard<std::mutex> lock(app.prefetch_mutex);
-                            if (app.prefetch_page == app.current_page && app.prefetch_rot == app.rotation &&
-                                !stale(app.prefetch_bucket) && !app.prefetch_bmp.empty()) {
-                                ready_bmp = std::move(app.prefetch_bmp);
-                                app.prefetch_page = -1;
-                            }
-                        }
-                        if (ready_bmp.empty()) {
-                            ready_bmp = app.doc.render_page(app.current_page, page_zoom, app.rotation);
-                        }
-                        app.page_tex = create_texture_from_bitmap(renderer, ready_bmp);
-                        app.cached_page = app.current_page;
-                        app.cached_rot = app.rotation;
-                        app.cached_zoom_bucket = zoom_bucket;
-                        if (screenshot_path.empty() && app.current_page + 1 < app.doc.page_count()) {
-                            app.kick_prefetch(app.current_page + 1, page_zoom, app.rotation);
-                        }
-                    }
-                    active_tex = app.page_tex;
-                }
-
-                // Past that limit, draw just the visible part at full sharpness once the view is still.
-                const bool want_detail = !show_diff && app.zoom > page_zoom * 1.02f;
-                if (want_detail && settled) {
-                    app.sharp.update(renderer, app.doc, app.current_page, app.rotation, app.view(), disp_w_pts, disp_h_pts, canvas_sz);
+                    const hb::pdf::RenderJob wanted{&ref_doc, ref_page, app.rotation, page_zoom, 0, 0, 0, 0, &app.doc, app.current_page};
+                    auto same_size = app.diff_job;
+                    same_size.zoom = wanted.zoom;
+                    diff_ready = app.diff_tex != nullptr && same_size == wanted;
+                    if (app.diff_job != wanted && (settled || !diff_ready)) app.renders.request(hb::pdf::RenderSlot::Diff, wanted);
                 }
 
                 ImGui::InvisibleButton("##canvas_hit", canvas_sz,
@@ -2866,13 +3230,21 @@ int main(int argc, char** argv) {
 
                 dl->AddRectFilled(ImVec2(page_origin.x + 4, page_origin.y + 4),
                                   ImVec2(page_end.x + 4, page_end.y + 4), IM_COL32(0, 0, 0, 80));
-                if (active_tex != nullptr) {
-                    dl->AddImage(reinterpret_cast<ImTextureID>(active_tex), page_origin, page_end,
-                                 ImVec2(0, 0), ImVec2(1, 1));
-                    if (want_detail) app.sharp.draw(dl, app.current_page, app.rotation, page_origin, app.zoom, IM_COL32_WHITE);
+                if (diff_ready) {
+                    dl->AddImage(reinterpret_cast<ImTextureID>(app.diff_tex), page_origin, page_end);
+                } else if (show_diff) {
+                    dl->AddRectFilled(page_origin, page_end, IM_COL32_WHITE);
                 } else {
-                    dl->AddRectFilled(page_origin, page_end, IM_COL32(255, 255, 255, 255));
+                    app.draw_sheet(dl, app.doc, app.current_page, disp_w_pts, disp_h_pts, page_origin, app.view(), canvas_sz, settled, false);
+                    const auto* shown = app.images.find(&app.doc, app.current_page, app.rotation);
+                    const int next = app.current_page + 1;
+                    if (settled && screenshot_path.empty() && next < app.doc.page_count() && shown != nullptr && shown->is_for(page_zoom)) {
+                        const auto* ahead = app.images.find(&app.doc, next, app.rotation); // so turning the page is instant
+                        if (ahead == nullptr) app.renders.request(hb::pdf::RenderSlot::Ahead, {&app.doc, next, app.rotation, page_zoom});
+                    }
                 }
+                if (show_diff) app.note_view(ref_doc, ref_page, app.page_w_pts, app.page_h_pts, page_origin, app.zoom, canvas_pos, canvas_sz);
+                app.note_view(app.doc, app.current_page, app.page_w_pts, app.page_h_pts, page_origin, app.zoom, canvas_pos, canvas_sz);
                 dl->AddRect(page_origin, page_end, IM_COL32(90, 100, 115, 180));
 
                 const hb::pdf::SheetLink* link = nullptr;
@@ -3002,6 +3374,15 @@ int main(int argc, char** argv) {
                 };
                 if (link != nullptr && topmost_at(io.MousePos, false) != nullptr) link = nullptr; // markups on top come first
                 app.link_menu(link);
+                if (link == nullptr && canvas_hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+                    (app.tool == ToolMode::Pan || app.tool == ToolMode::Select)) {
+                    ImGui::OpenPopup("##view_menu");
+                }
+                if (ImGui::BeginPopup("##view_menu")) {
+                    if (ImGui::MenuItem("Copy this view", "Ctrl+Shift+C")) app.copy_view();
+                    if (ImGui::MenuItem("Export this view as PDF...", nullptr, false, !show_diff)) app.export_view(window);
+                    ImGui::EndPopup();
+                }
                 if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                     app.link_pressed = link != nullptr;
                     if (link != nullptr) app.pressed_link = *link;
@@ -3067,6 +3448,7 @@ int main(int argc, char** argv) {
                             if (std::hypot(io.MousePos.x - b1.x, io.MousePos.y - b1.y) <= 12.0f) {
                                 app.dragging_resize = true;
                                 app.drag_corner = b0;
+                                app.drag_orig_rect = sel->rect;
                                 app.drag_orig_font = sel->font_size;
                                 app.drag_orig_w = std::max(1.0f, b1.x - b0.x);
                             }
@@ -3134,7 +3516,14 @@ int main(int argc, char** argv) {
                         sel.rect = hb::pdf::PdfRect{sel.rect.left + ax - bx, sel.rect.bottom + ay - by,
                                                     sel.rect.right + ax - bx, sel.rect.top + ay - by};
                     } else {
-                        const ImVec2 to(std::max(io.MousePos.x, app.drag_corner.x + 8.0f), std::max(io.MousePos.y, app.drag_corner.y + 8.0f));
+                        ImVec2 to(std::max(io.MousePos.x, app.drag_corner.x + 8.0f), std::max(io.MousePos.y, app.drag_corner.y + 8.0f));
+                        if (sel.kind == hb::pdf::MarkupKind::StampPaste && !io.KeyShift) { // keeps its proportions
+                            const auto o = app.drag_orig_rect.normalized();
+                            const bool sideways = app.rotation % 2 != 0;
+                            const float w = std::max(1.0f, sideways ? o.height() : o.width()), h = std::max(1.0f, sideways ? o.width() : o.height());
+                            const float k = std::max((to.x - app.drag_corner.x) / w, (to.y - app.drag_corner.y) / h);
+                            to = ImVec2(app.drag_corner.x + w * k, app.drag_corner.y + h * k);
+                        }
                         const auto [ax, ay] = screen_to_pdf(app.drag_corner, app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation);
                         const auto [bx, by] = screen_to_pdf(to, app.page_w_pts, app.page_h_pts, page_origin, app.zoom, app.rotation);
                         sel.rect = hb::pdf::PdfRect{ax, ay, bx, by}.normalized();
@@ -3295,7 +3684,10 @@ int main(int argc, char** argv) {
 
         static constexpr hb::ui::ShortcutEntry kPdfKeys[] = {
             {"Ctrl+Z / Ctrl+Y", "Undo / Redo markups"},
+            {"Ctrl+B", "Show or hide the side panel"},
+            {"Ctrl+Shift+C", "Copy the current view as a picture"},
             {"Ctrl+V", "Paste copied section snapshot"},
+            {"Shift + Resize", "Stretch a pasted section out of proportion"},
             {"Shift + Drag", "Snap Measure / Arrow / Callout to 45 deg"},
             {"Left / Right", "Previous / Next sheet, same position"},
             {"Alt+Left / Alt+Right", "Back / Forward after a jump"},
@@ -3344,7 +3736,7 @@ int main(int argc, char** argv) {
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
 
-        if (app.view_settling || app.pinned_settling || app.searching || app.thumbs_pending) idle_frames = std::max(idle_frames, 2); // keep going until the sharp redraw
+        if (app.view_settling || app.pinned_settling || app.searching) idle_frames = std::max(idle_frames, 2); // keep going until the sharp redraw
         ++frame_counter;
         if (!screenshot_path.empty() && frame_counter >= 5) {
             hb::ui::save_renderer_png(renderer, screenshot_path);
@@ -3354,16 +3746,15 @@ int main(int argc, char** argv) {
     }
 
     if (screenshot_path.empty()) {
-        int ww = 1360, wh = 820;
-        SDL_GetWindowSize(window, &ww, &wh);
         prefs.set_bool("dark_theme", app.dark_theme);
         prefs.set_bool("wheel_scrolls", app.wheel_scrolls);
         prefs.set_bool("show_links", app.show_links);
-        prefs.set_int("win_w", ww);
-        prefs.set_int("win_h", wh);
+        hb::ui::save_window(window, prefs);
         prefs.save(prefs_path);
     }
 
+    app.renders.stop();
+    app.stop_reading_text();
     app.clear_caches();
     app.clear_stamp_textures();
     ImGui_ImplSDLRenderer3_Shutdown();

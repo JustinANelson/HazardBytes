@@ -4,6 +4,7 @@
 #include "hb/ui/platform.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
+#include "hb/ui/window.hpp"
 #include "hb/version.hpp"
 
 #include <SDL3/SDL.h>
@@ -268,6 +269,7 @@ int main(int argc, char** argv) {
     std::string title = std::string("HazardBytes Pad v") + hb::kVersion + (portable ? " [Portable]" : "");
     SDL_Window* window = SDL_CreateWindow(title.c_str(), init_w, init_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window) SDL_SetWindowMinimumSize(window, 860, 560);
+    if (screenshot_path.empty()) hb::ui::restore_window(window, prefs);
     SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, screenshot_path.empty() ? nullptr : "software") : nullptr;
     if (!renderer && window) renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) { SDL_Quit(); return 1; }
@@ -823,12 +825,9 @@ int main(int argc, char** argv) {
 
     if (dirty && !active_path.empty() && !demo_verify) save_active(true);
     if (screenshot_path.empty()) {
-        int ww = 0, wh = 0;
-        SDL_GetWindowSize(window, &ww, &wh);
         prefs.set_bool("dark_theme", dark);
         prefs.set_bool("show_preview", show_preview);
-        if (ww >= 860) prefs.set_int("win_w", ww);
-        if (wh >= 560) prefs.set_int("win_h", wh);
+        hb::ui::save_window(window, prefs);
         prefs.save(prefs_path);
     }
 

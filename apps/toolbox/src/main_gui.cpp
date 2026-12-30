@@ -12,6 +12,7 @@
 #include "hb/ui/platform.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
+#include "hb/ui/window.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -574,6 +575,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     SDL_SetWindowMinimumSize(window, 980, 680);
+    if (screenshot_path.empty()) hb::ui::restore_window(window, prefs);
     SDL_Renderer* renderer = SDL_CreateRenderer(window, screenshot_path.empty() ? nullptr : "software");
     if (renderer == nullptr) renderer = SDL_CreateRenderer(window, nullptr);
     if (renderer == nullptr) {
@@ -1512,8 +1514,6 @@ int main(int argc, char** argv) {
     }
 
     if (screenshot_path.empty()) {
-        int ww = 1120, wh = 740;
-        SDL_GetWindowSize(window, &ww, &wh);
         prefs.set_bool("dark_theme", app.dark_theme);
         prefs.set_string("custom_tools", serialize_custom_tools(app.custom_tools));
         {
@@ -1524,8 +1524,7 @@ int main(int argc, char** argv) {
             }
             prefs.set_string("recommended_links", links);
         }
-        prefs.set_int("win_w", ww);
-        prefs.set_int("win_h", wh);
+        hb::ui::save_window(window, prefs);
         prefs.save(prefs_path);
     }
 

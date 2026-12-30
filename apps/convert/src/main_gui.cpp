@@ -4,6 +4,7 @@
 #include "hb/ui/platform.hpp"
 #include "hb/ui/screenshot.hpp"
 #include "hb/ui/theme.hpp"
+#include "hb/ui/window.hpp"
 #include "hb/version.hpp"
 
 #include <SDL3/SDL.h>
@@ -177,6 +178,7 @@ int main(int argc, char** argv) {
     std::string title = std::string("HazardBytes Convert v") + hb::kVersion + (portable ? " [Portable]" : "");
     SDL_Window* window = SDL_CreateWindow(title.c_str(), init_w, init_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window) SDL_SetWindowMinimumSize(window, 820, 540);
+    if (screenshot_path.empty()) hb::ui::restore_window(window, prefs);
     SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, screenshot_path.empty() ? nullptr : "software") : nullptr;
     if (!renderer && window) renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) { SDL_Quit(); return 1; }
@@ -699,8 +701,6 @@ int main(int argc, char** argv) {
 
     clear_previews();
     if (screenshot_path.empty()) {
-        int ww = 1060, wh = 660;
-        SDL_GetWindowSize(window, &ww, &wh);
         prefs.set_bool("dark_theme", dark);
         prefs.set_int("preset_idx", preset_idx);
         prefs.set_int("resize_mode", resize_mode_idx);
@@ -713,8 +713,7 @@ int main(int argc, char** argv) {
         prefs.set_int("name_tmpl_idx", name_tmpl_idx);
         prefs.set_bool("field_stamp", opts.add_field_stamp);
         prefs.set_bool("auto_orient", opts.auto_orient);
-        prefs.set_int("win_w", ww);
-        prefs.set_int("win_h", wh);
+        hb::ui::save_window(window, prefs);
         prefs.save(prefs_path);
     }
 

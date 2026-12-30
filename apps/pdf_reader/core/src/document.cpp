@@ -10,6 +10,7 @@
 #include "fpdf_ppo.h"
 #include "fpdf_save.h"
 #include "fpdf_text.h"
+#include "fpdf_transformpage.h"
 #include "fpdfview.h"
 
 #include <algorithm>
@@ -635,6 +636,10 @@ bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out
     doc_ = d;
     page_count_ = FPDF_GetPageCount(d);
     page_sizes_.assign(static_cast<std::size_t>(std::max(0, page_count_)), {0.0f, 0.0f});
+    for (int i = 0; i < page_count_; ++i) { // read once, so asking for a size never waits for a drawing
+        FS_SIZEF size{};
+        if (FPDF_GetPageSizeByIndexF(d, i, &size)) page_sizes_[static_cast<std::size_t>(i)] = {size.width, size.height};
+    }
     path_ = path;
     std::error_code mt_ec;
     loaded_mtime_ = std::filesystem::last_write_time(path, mt_ec);
@@ -659,6 +664,7 @@ bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out
 
 void PdfDocument::close() {
     std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
+    close_loaded_pages();
     if (doc_ != nullptr) {
         FPDF_CloseDocument(static_cast<FPDF_DOCUMENT>(doc_));
         doc_ = nullptr;
@@ -686,18 +692,32 @@ bool PdfDocument::page_size_pts(int page_index, float& width, float& height) con
     if (page_index < 0 || page_index >= page_count_) {
         return false;
     }
-    auto& known = page_sizes_[static_cast<std::size_t>(page_index)];
-    if (known.first <= 0.0f) {
-        std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
-        FS_SIZEF sz{};
-        if (!FPDF_GetPageSizeByIndexF(static_cast<FPDF_DOCUMENT>(doc_), page_index, &sz)) {
-            return false;
-        }
-        known = {sz.width, sz.height};
-    }
+    const auto& known = page_sizes_[static_cast<std::size_t>(page_index)];
+    if (known.first <= 0.0f) return false;
     width = known.first;
     height = known.second;
     return true;
+}
+
+void* PdfDocument::loaded_page(int page_index) const {
+    const auto it = std::find_if(loaded_pages_.begin(), loaded_pages_.end(), [&](const auto& p) { return p.first == page_index; });
+    if (it != loaded_pages_.end()) {
+        std::rotate(it, it + 1, loaded_pages_.end());
+        return loaded_pages_.back().second;
+    }
+    FPDF_PAGE page = FPDF_LoadPage(static_cast<FPDF_DOCUMENT>(doc_), page_index);
+    if (page == nullptr) return nullptr;
+    if (loaded_pages_.size() >= kLoadedPages) {
+        FPDF_ClosePage(static_cast<FPDF_PAGE>(loaded_pages_.front().second));
+        loaded_pages_.erase(loaded_pages_.begin());
+    }
+    loaded_pages_.emplace_back(page_index, page);
+    return page;
+}
+
+void PdfDocument::close_loaded_pages() const {
+    for (const auto& [index, page] : loaded_pages_) FPDF_ClosePage(static_cast<FPDF_PAGE>(page));
+    loaded_pages_.clear();
 }
 
 PageBitmap PdfDocument::render_region(int page_index, float scale, int rotation_steps,
@@ -708,7 +728,7 @@ PageBitmap PdfDocument::render_region(int page_index, float scale, int rotation_
         width <= 0 || height <= 0 || width > 16384 || height > 16384) {
         return out;
     }
-    FPDF_PAGE page = FPDF_LoadPage(static_cast<FPDF_DOCUMENT>(doc_), page_index);
+    auto page = static_cast<FPDF_PAGE>(loaded_page(page_index));
     if (page == nullptr) {
         return out;
     }
@@ -728,17 +748,19 @@ PageBitmap PdfDocument::render_region(int page_index, float scale, int rotation_
     } else {
         out = {};
     }
-    FPDF_ClosePage(page);
     return out;
 }
 
-PageBitmap PdfDocument::render_page(int page_index, float scale, int rotation_steps) const {
+PageBitmap PdfDocument::render_page(int page_index, float scale, int rotation_steps, bool keep_loaded) const {
     std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     PageBitmap out{};
     if (doc_ == nullptr || page_index < 0 || page_index >= page_count()) {
         return out;
     }
-    FPDF_PAGE page = FPDF_LoadPage(static_cast<FPDF_DOCUMENT>(doc_), page_index);
+    const bool passing = !keep_loaded && std::none_of(loaded_pages_.begin(), loaded_pages_.end(),
+                                                      [&](const auto& p) { return p.first == page_index; });
+    FPDF_PAGE page = passing ? FPDF_LoadPage(static_cast<FPDF_DOCUMENT>(doc_), page_index)
+                             : static_cast<FPDF_PAGE>(loaded_page(page_index));
     if (page == nullptr) {
         return out;
     }
@@ -771,7 +793,7 @@ PageBitmap PdfDocument::render_page(int page_index, float scale, int rotation_st
         out = {};
     }
 
-    FPDF_ClosePage(page);
+    if (passing) FPDF_ClosePage(page);
     return out;
 }
 
@@ -1190,6 +1212,114 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
     return write_file_atomic(out_path, bytes, error_out);
 }
 
+// A new document whose only page shows `parts`. Returns an FPDF_DOCUMENT, or null.
+void* compose_view(const std::vector<ViewPart>& parts, std::string* error_out) {
+    auto fail = [&](FPDF_DOCUMENT doc, const char* why) -> void* {
+        if (doc != nullptr) FPDF_CloseDocument(doc);
+        if (error_out != nullptr) *error_out = why;
+        return nullptr;
+    };
+    if (parts.empty()) return fail(nullptr, "Nothing is in view.");
+    FPDF_DOCUMENT out = FPDF_CreateNewDocument();
+    if (out == nullptr) return fail(nullptr, "Failed to create the PDF.");
+    float max_w = 0.0f, max_h = 0.0f;
+    for (std::size_t n = 0; n < parts.size(); ++n) {
+        const ViewPart& part = parts[n];
+        const PdfRect region = part.region.normalized();
+        if (part.doc == nullptr || part.doc->file_bytes_.empty() || region.width() < 1.0f || region.height() < 1.0f) {
+            return fail(out, "Nothing is in view.");
+        }
+        std::vector<std::uint8_t> scratch = part.doc->file_bytes_;
+        FPDF_DOCUMENT src = load_scratch(scratch);
+        FPDF_PAGE page = src != nullptr ? FPDF_LoadPage(src, part.page_index) : nullptr;
+        if (page == nullptr) {
+            if (src != nullptr) FPDF_CloseDocument(src);
+            return fail(out, "Failed to load the sheet.");
+        }
+        remove_saved_markups(src, page, part.page_index, [](const MarkupItem&) { return false; });
+        bool drawn = false;
+        if (part.markups != nullptr) {
+            for (const auto& m : *part.markups) {
+                if (m.page_index != part.page_index) continue;
+                burn_markup_into_page(src, page, m);
+                drawn = true;
+            }
+        }
+        if (drawn) FPDFPage_GenerateContent(page);
+        if (FPDFPage_GetAnnotCount(page) > 0) FPDFPage_Flatten(page, FLAT_NORMALDISPLAY); // notes from other programs
+
+        const PdfRect box = PageSpace::of(page).to_file(region).normalized();
+        FPDFPage_SetMediaBox(page, box.left, box.bottom, box.right, box.top);
+        FPDFPage_SetCropBox(page, box.left, box.bottom, box.right, box.top);
+        FPDFPage_SetRotation(page, ((FPDFPage_GetRotation(page) + part.rotation_steps) % 4 + 4) % 4);
+        FPDF_ClosePage(page);
+
+        const std::string number = std::to_string(part.page_index + 1);
+        const bool imported = FPDF_ImportPages(out, src, number.c_str(), static_cast<int>(n));
+        FPDF_CloseDocument(src);
+        if (!imported) return fail(out, "Failed to copy the sheet.");
+        const bool sideways = part.rotation_steps % 2 != 0;
+        max_w = std::max(max_w, sideways ? region.height() : region.width());
+        max_h = std::max(max_h, sideways ? region.width() : region.height());
+    }
+    if (parts.size() == 1) return out;
+    // Equal places, each big enough for the largest part, so nothing is scaled.
+    const float total_w = max_w * static_cast<float>(parts.size());
+    FPDF_DOCUMENT joined = FPDF_ImportNPagesToOne(out, total_w, max_h, parts.size(), 1);
+    if (joined == nullptr) return fail(out, "Failed to put the sheets side by side.");
+    FPDF_CloseDocument(out);
+    if (FPDF_PAGE page = FPDF_LoadPage(joined, 0)) { // a line between the sheets
+        const float line = std::max(1.0f, total_w * 0.002f);
+        for (std::size_t n = 1; n < parts.size(); ++n) {
+            FPDF_PAGEOBJECT bar = FPDFPageObj_CreateNewRect(max_w * static_cast<float>(n) - line * 0.5f, 0.0f, line, max_h);
+            FPDFPageObj_SetFillColor(bar, 110, 110, 110, 255);
+            FPDFPath_SetDrawMode(bar, FPDF_FILLMODE_WINDING, 0);
+            FPDFPage_InsertObject(page, bar);
+        }
+        FPDFPage_GenerateContent(page);
+        FPDF_ClosePage(page);
+    }
+    return joined;
+}
+
+bool export_view_pdf(const std::vector<ViewPart>& parts, const std::filesystem::path& out_path, std::string* error_out) {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
+    auto doc = static_cast<FPDF_DOCUMENT>(compose_view(parts, error_out));
+    if (doc == nullptr) return false;
+    std::vector<std::uint8_t> bytes;
+    const bool ok = serialize(doc, bytes);
+    FPDF_CloseDocument(doc);
+    if (!ok) {
+        if (error_out != nullptr) *error_out = "Failed while saving the PDF.";
+        return false;
+    }
+    return write_file_atomic(out_path, bytes, error_out);
+}
+
+PageBitmap render_view(const std::vector<ViewPart>& parts, float scale) {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
+    PageBitmap out{};
+    auto doc = static_cast<FPDF_DOCUMENT>(compose_view(parts, nullptr));
+    if (doc == nullptr) return out;
+    if (FPDF_PAGE page = FPDF_LoadPage(doc, 0)) {
+        const float w = FPDF_GetPageWidthF(page), h = FPDF_GetPageHeightF(page);
+        const float s = std::min(scale, PdfDocument::kMaxPagePixels / std::max({w, h, 1.0f}));
+        out.width = std::max(1, static_cast<int>(std::round(w * s)));
+        out.height = std::max(1, static_cast<int>(std::round(h * s)));
+        out.bgra.assign(static_cast<std::size_t>(out.width) * static_cast<std::size_t>(out.height) * 4u, 255);
+        if (FPDF_BITMAP bmp = FPDFBitmap_CreateEx(out.width, out.height, FPDFBitmap_BGRA, out.bgra.data(), out.width * 4)) {
+            FPDFBitmap_FillRect(bmp, 0, 0, out.width, out.height, 0xFFFFFFFFu);
+            FPDF_RenderPageBitmap(bmp, page, 0, 0, out.width, out.height, 0, FPDF_ANNOT);
+            FPDFBitmap_Destroy(bmp);
+        } else {
+            out = {};
+        }
+        FPDF_ClosePage(page);
+    }
+    FPDF_CloseDocument(doc);
+    return out;
+}
+
 bool PdfDocument::extract_pages(std::string_view page_range,
                                 const std::filesystem::path& out_path,
                                 std::string* error_out) const {
@@ -1384,6 +1514,39 @@ std::string format_measurement(float pdf_dist_pts, float pts_per_unit, bool metr
         std::snprintf(buf, sizeof(buf), "%d'-%.1f\"", feet, inches);
     }
     return std::string(buf);
+}
+
+PageBitmap shrink_drawing(const PageBitmap& src, int width, int height) {
+    PageBitmap out{};
+    if (src.empty() || width < 1 || height < 1 || width > src.width || height > src.height ||
+        (width == src.width && height == src.height)) return out;
+    out.width = width;
+    out.height = height;
+    out.bgra.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u);
+    auto edge = [](int i, int from, int to) { return static_cast<int>(static_cast<std::int64_t>(i) * from / to); };
+    std::uint8_t* to = out.bgra.data();
+    for (int y = 0; y < height; ++y) {
+        const int y0 = edge(y, src.height, height), y1 = edge(y + 1, src.height, height);
+        for (int x = 0; x < width; ++x, to += 4) {
+            const int x0 = edge(x, src.width, width), x1 = edge(x + 1, src.width, width);
+            // Each source pixel counts once: half the average, half the darkest, so a hairline stays one clear pixel.
+            unsigned sum[4] = {0, 0, 0, 0}, darkest[4] = {255, 255, 255, 255};
+            for (int sy = y0; sy < y1; ++sy) {
+                const std::uint8_t* from = &src.bgra[(static_cast<std::size_t>(sy) * static_cast<std::size_t>(src.width) +
+                                                      static_cast<std::size_t>(x0)) * 4u];
+                for (int sx = x0; sx < x1; ++sx, from += 4) {
+                    for (int c = 0; c < 4; ++c) {
+                        sum[c] += from[c];
+                        darkest[c] = std::min<unsigned>(darkest[c], from[c]);
+                    }
+                }
+            }
+            const unsigned count = static_cast<unsigned>((y1 - y0) * (x1 - x0));
+            for (int c = 0; c < 3; ++c) to[c] = static_cast<std::uint8_t>((sum[c] / count + darkest[c]) / 2u);
+            to[3] = static_cast<std::uint8_t>(sum[3] / count);
+        }
+    }
+    return out;
 }
 
 PageBitmap compute_visual_diff(const PageBitmap& rev_a, const PageBitmap& rev_b) {
