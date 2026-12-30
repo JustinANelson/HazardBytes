@@ -49,7 +49,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "sweep",
             "HazardBytes Sweep",
             hb::kVersion,
-            "Fast NTFS MFT disk analyzer, treemap, stale/top files, SHA-256 duplicates, safe cache cleanup, startup auditor & offline file triage.",
+            "NTFS disk analyzer, treemap, SHA-256 duplicates, safe cache cleanup, startup audit & file triage.",
             "hb_sweep.exe",
             {},
             "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_sweep.exe",
@@ -61,7 +61,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "pdf_reader",
             "HazardBytes PDF",
             hb::kVersion,
-            "Fast PDFium-backed viewer & construction-doc markup tool: copy/paste sections, Split/Diff, Cloud, Measure, stamps, search & bookmarks.",
+            "PDFium viewer & AEC markup: copy/paste, Split/Diff, Cloud, Measure, stamps, Flatten & bookmarks.",
             "hb_pdf.exe",
             {"pdfium.dll"},
             "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_pdf.exe",
@@ -73,7 +73,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "convert",
             "HazardBytes Convert",
             hb::kVersion,
-            "Offline batch image resizer, compressor & format converter (JPG/PNG/BMP) - strips all GPS/EXIF metadata automatically.",
+            "Multi-threaded batch image resizer, rename, adjust, EXIF strip & Image-to-PDF (JPG/PNG/BMP).",
             "hb_convert.exe",
             {},
             "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_convert.exe",
@@ -85,7 +85,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "pad",
             "HazardBytes Pad",
             hb::kVersion,
-            "Fast offline plain-text/Markdown scratchpad with reusable RFI, punch-list & field-verification snippet templates.",
+            "Offline Markdown scratchpad with live split preview, [[wiki links]], tags, checklists & snippets.",
             "hb_pad.exe",
             {},
             "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_pad.exe",
@@ -97,7 +97,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "drop",
             "HazardBytes Drop",
             hb::kVersion,
-            "Zero-account LAN-only file & clipboard transfer over TCP with shared PIN authentication and SHA-256 verification.",
+            "Zero-account LAN TCP transfer with AES-256-GCM encryption, resume, QR pairing & clipboard beam.",
             "hb_drop.exe",
             {},
             "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_drop.exe",
@@ -109,7 +109,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "capture",
             "HazardBytes Capture",
             hb::kVersion,
-            "Fast offline screenshot snip, annotate & redact tool: arrows, boxes, highlights, step pins, text, pixelate & blur.",
+            "Offline screenshot snip, annotate & redact: arrows, boxes, highlights, step pins, pixelate & blur.",
             "hb_capture.exe",
             {},
             "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_capture.exe",
@@ -121,7 +121,7 @@ std::vector<AppCatalogEntry> default_catalog() {
             "view",
             "HazardBytes View",
             hb::kVersion,
-            "Instant native C++ image viewer with async folder indexing, prev/next prefetch, side-by-side Compare & EXIF info.",
+            "Instant native C++ image viewer with async folder scan, prefetch, Compare & EXIF info.",
             "hb_view.exe",
             {},
             "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_view.exe",
@@ -129,7 +129,170 @@ std::vector<AppCatalogEntry> default_catalog() {
             0,
             false,
         },
+        AppCatalogEntry{
+            "net",
+            "HazardBytes Net",
+            hb::kVersion,
+            "Offline LAN scanner (ARP+ICMP), OUI lookup, TCP port probe, ping sparkline, active connections & WoL.",
+            "hb_net.exe",
+            {},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_net.exe",
+            "",
+            0,
+            false,
+        },
+        AppCatalogEntry{
+            "deck",
+            "HazardBytes Deck",
+            hb::kVersion,
+            "Homelab & project control deck: 1-click SSH/RDP/Web/SMB/Folder launch, live health checks, WoL & snippets.",
+            "hb_deck.exe",
+            {},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_deck.exe",
+            "",
+            0,
+            false,
+        },
+        AppCatalogEntry{
+            "log",
+            "HazardBytes Log",
+            hb::kVersion,
+            "Instant multi-GB log viewer & live tail with color highlights, regex filtering, bookmarks & JSON pretty-print.",
+            "hb_log.exe",
+            {},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_log.exe",
+            "",
+            0,
+            false,
+        },
+        AppCatalogEntry{
+            "serial",
+            "HazardBytes Serial",
+            hb::kVersion,
+            "Modern auto-reconnecting COM/serial console with timestamps, ASCII/Hex view, DTR/RTS & saved macros.",
+            "hb_serial.exe",
+            {},
+            "https://github.com/JustinANelson/HazardBytes/releases/latest/download/hb_serial.exe",
+            "",
+            0,
+            false,
+        },
     };
+}
+
+std::vector<RecommendedAppEntry> default_recommended_apps() {
+    return {
+        {"7zip", "7-Zip", "Files & Archive",
+         "Tiny, native, commercially free archiver covering 30+ formats.",
+         "7zip.7zip", "https://www.7-zip.org/",
+         {"7zFM.exe", "7z.exe"}, {"7-Zip"}},
+        {"everything", "Everything", "Files & Archive",
+         "Instant NTFS filename search with unmatched speed & footprint.",
+         "voidtools.Everything", "https://www.voidtools.com/",
+         {"Everything.exe"}, {"Everything"}},
+        {"hxd", "HxD", "Files & Archive",
+         "Fast, native, commercially free hex & disk editor.",
+         "MHNexus.HxD", "https://mh-nexus.de/en/hxd/",
+         {"HxD.exe", "HxD64.exe"}, {"HxD"}},
+        {"wt", "Windows Terminal", "Homelab & Dev",
+         "GPU-accelerated native terminal & OpenSSH host (used by Deck).",
+         "Microsoft.WindowsTerminal", "https://github.com/microsoft/terminal",
+         {"wt.exe"}, {}},
+        {"winscp", "WinSCP", "Homelab & Dev",
+         "Open-source, portable SFTP / SCP / FTP client for homelab servers.",
+         "WinSCP.WinSCP", "https://winscp.net/",
+         {"WinSCP.exe"}, {"WinSCP"}},
+        {"devtoys", "DevToys", "Homelab & Dev",
+         "Offline Swiss Army knife for JSON, Base64, JWT, Cron, Regex & hashes.",
+         "DevToys-app.DevToys", "https://devtoys.app/",
+         {"DevToys.exe"}, {"DevToys"}},
+        {"heidisql", "HeidiSQL", "Homelab & Dev",
+         "Tiny, native, portable SQL client (MySQL, Postgres, SQLite, MSSQL).",
+         "HeidiSQL.HeidiSQL", "https://www.heidisql.com/",
+         {"heidisql.exe"}, {"HeidiSQL"}},
+        {"bruno", "Bruno", "Homelab & Dev",
+         "Local-first, Git-friendly API client replacing Postman/Insomnia.",
+         "Bruno.Bruno", "https://www.usebruno.com/",
+         {"Bruno.exe"}, {"Bruno"}},
+        {"keepassxc", "KeePassXC", "Security & Sync",
+         "Audited offline password vault - we never roll custom crypto vaults.",
+         "KeePassXCTeam.KeePassXC", "https://keepassxc.org/",
+         {"KeePassXC.exe"}, {"KeePassXC"}},
+        {"syncthing", "Syncthing", "Security & Sync",
+         "Decentralized open-source continuous folder sync across devices.",
+         "Syncthing.Syncthing", "https://syncthing.net/",
+         {"syncthing.exe"}, {"Syncthing"}},
+        {"tailscale", "Tailscale", "Security & Sync",
+         "Zero-config WireGuard mesh VPN for secure remote homelab access.",
+         "Tailscale.Tailscale", "https://tailscale.com/",
+         {"tailscale-ipn.exe", "tailscale.exe"}, {"Tailscale"}},
+        {"mpv", "mpv", "Media",
+         "Minimal, hardware-accelerated open-source media player.",
+         "shinchiro.mpv", "https://mpv.io/",
+         {"mpv.exe"}, {"mpv"}},
+        {"losslesscut", "LosslessCut", "Media",
+         "Fast lossless video/audio trimming & remuxing without re-encoding.",
+         "mifi.LosslessCut", "https://github.com/mifi/lossless-cut",
+         {"LosslessCut.exe"}, {"LosslessCut"}},
+        {"ffmpeg", "FFmpeg", "Media",
+         "The standard open-source media transcoding & inspection CLI.",
+         "Gyan.FFmpeg", "https://ffmpeg.org/",
+         {"ffmpeg.exe"}, {"ffmpeg", "FFmpeg\\bin"}},
+    };
+}
+
+std::filesystem::path detect_recommended_app_exe(const RecommendedAppEntry& app,
+                                                 const std::filesystem::path& toolbox_dir,
+                                                 const std::filesystem::path& custom_repo_dir,
+                                                 const std::filesystem::path& linked_override) {
+    if (!linked_override.empty() && file_exists(linked_override)) {
+        return linked_override;
+    }
+
+    auto check_dir = [&](const std::filesystem::path& dir) -> std::filesystem::path {
+        if (dir.empty()) return {};
+        for (const auto& exe : app.exe_candidates) {
+            const auto p = dir / exe;
+            if (file_exists(p)) return p;
+        }
+        return {};
+    };
+
+    if (auto p = check_dir(custom_repo_dir); !p.empty()) return p;
+    if (auto p = check_dir(toolbox_dir); !p.empty()) return p;
+    if (auto p = check_dir(toolbox_dir / "tools"); !p.empty()) return p;
+    if (auto p = check_dir(toolbox_dir / "custom_tools"); !p.empty()) return p;
+
+#ifdef _WIN32
+    std::vector<std::filesystem::path> roots;
+    auto push_env = [&](const char* var, const char* suffix = nullptr) {
+        if (const char* v = std::getenv(var); v && *v) {
+            std::filesystem::path r(v);
+            if (suffix && *suffix) r /= suffix;
+            roots.push_back(std::move(r));
+        }
+    };
+    push_env("ProgramFiles");
+    push_env("ProgramFiles(x86)");
+    push_env("LOCALAPPDATA", "Programs");
+    push_env("LOCALAPPDATA", "Microsoft\\WindowsApps");
+
+    for (const auto& root : roots) {
+        if (auto p = check_dir(root); !p.empty()) return p;
+        for (const auto& sub : app.known_subdirs) {
+            if (auto p = check_dir(root / sub); !p.empty()) return p;
+        }
+    }
+
+    for (const auto& exe : app.exe_candidates) {
+        const std::wstring wexe = utf8_to_wide(exe);
+        wchar_t found[MAX_PATH]{};
+        if (SearchPathW(nullptr, wexe.c_str(), nullptr, MAX_PATH, found, nullptr) > 0) {
+            return std::filesystem::path(found);
+        }
+    }
+#endif
+    return {};
 }
 
 std::string derive_sibling_url(std::string_view base_url, std::string_view filename) {
@@ -247,7 +410,8 @@ UsbKitResult export_offline_usb_kit(const std::vector<AppCatalogEntry>& catalog,
                                     const std::filesystem::path& toolbox_dir,
                                     bool portable,
                                     const std::filesystem::path& custom_repo_dir,
-                                    const std::filesystem::path& dest_dir) {
+                                    const std::filesystem::path& dest_dir,
+                                    const std::vector<std::filesystem::path>& extra_portable_exes) {
     UsbKitResult res{};
     if (dest_dir.empty()) {
         res.error = "No destination folder chosen.";
@@ -292,6 +456,16 @@ UsbKitResult export_offline_usb_kit(const std::vector<AppCatalogEntry>& catalog,
                 ec.clear();
             }
         }
+    }
+
+    for (const auto& extra : extra_portable_exes) {
+        if (!file_exists(extra)) continue;
+        const auto tools_dir = dest_dir / "tools";
+        std::filesystem::create_directories(tools_dir, ec);
+        std::filesystem::copy_file(extra, tools_dir / extra.filename(),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (!ec) ++res.files_copied;
+        ec.clear();
     }
 
     res.ok = res.files_copied > 1;

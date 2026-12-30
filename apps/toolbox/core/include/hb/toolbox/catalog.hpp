@@ -37,7 +37,23 @@ struct EphemeralRunResult {
     std::string error;
 };
 
+struct RecommendedAppEntry {
+    std::string id;
+    std::string name;
+    std::string category;
+    std::string why;
+    std::string winget_id;
+    std::string homepage_url;
+    std::vector<std::string> exe_candidates;
+    std::vector<std::string> known_subdirs;
+};
+
 std::vector<AppCatalogEntry> default_catalog();
+std::vector<RecommendedAppEntry> default_recommended_apps();
+std::filesystem::path detect_recommended_app_exe(const RecommendedAppEntry& app,
+                                                 const std::filesystem::path& toolbox_dir,
+                                                 const std::filesystem::path& custom_repo_dir = {},
+                                                 const std::filesystem::path& linked_override = {});
 std::string derive_sibling_url(std::string_view base_url, std::string_view filename);
 std::filesystem::path managed_app_dir(const std::string& app_id, bool portable);
 std::filesystem::path find_local_app_exe(const AppCatalogEntry& app,
@@ -61,7 +77,8 @@ UsbKitResult export_offline_usb_kit(const std::vector<AppCatalogEntry>& catalog,
                                     const std::filesystem::path& toolbox_dir,
                                     bool portable,
                                     const std::filesystem::path& custom_repo_dir,
-                                    const std::filesystem::path& dest_dir);
+                                    const std::filesystem::path& dest_dir,
+                                    const std::vector<std::filesystem::path>& extra_portable_exes = {});
 enum class VerifyState : std::uint8_t {
     Unchecked = 0,
     Verified = 1,

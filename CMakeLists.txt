@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(HazardBytes VERSION 0.1.0 LANGUAGES C CXX)
 
-set(HB_VERSION_STRING "0.1.0-alpha.6")
+set(HB_VERSION_STRING "0.1.0-alpha.7")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,3 +42,7 @@ add_subdirectory(apps/capture)
 add_subdirectory(apps/view)
 add_subdirectory(apps/pad)
 add_subdirectory(apps/drop)
+add_subdirectory(apps/net)
+add_subdirectory(apps/deck)
+add_subdirectory(apps/log)
+add_subdirectory(apps/serial)

@@ -30,6 +30,10 @@ inline constexpr ImVec4 kAccentCapture = kHazardAmber;
 inline constexpr ImVec4 kAccentView    = kHazardAmber;
 inline constexpr ImVec4 kAccentPad     = kHazardAmber;
 inline constexpr ImVec4 kAccentDrop    = kHazardAmber;
+inline constexpr ImVec4 kAccentNet     = kHazardAmber;
+inline constexpr ImVec4 kAccentDeck    = kHazardAmber;
+inline constexpr ImVec4 kAccentLog     = kHazardAmber;
+inline constexpr ImVec4 kAccentSerial  = kHazardAmber;
 
 void apply_theme(bool dark, ImVec4 accent = kAccentToolbox);
 bool load_system_fonts(float base_px = 15.0f);

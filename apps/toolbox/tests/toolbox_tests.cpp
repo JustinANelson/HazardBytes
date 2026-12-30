@@ -143,8 +143,8 @@ int main() {
         // 10. read_exe_product_version returns empty cleanly on non-PE files
         CHECK(hb::toolbox::read_exe_product_version(src).empty());
 
-        // 11. default_catalog has 7 apps (Sweep, PDF, Convert, Pad, Drop, Capture, View)
-        CHECK(hb::toolbox::default_catalog().size() == 7);
+        // 11. default_catalog has 11 apps
+        CHECK(hb::toolbox::default_catalog().size() == 11);
 
         // 12. verify_local_manifest checks match, mismatch, and missing entries
         std::unordered_map<std::string, std::string> sums;
@@ -154,6 +154,24 @@ int main() {
         sums["source.bin"] = "0000000000000000000000000000000000000000000000000000000000000000";
         CHECK(hb::toolbox::verify_local_manifest(src, sums) == hb::toolbox::VerifyState::Mismatch);
         CHECK(hb::toolbox::verify_local_manifest(tmp / "nonexistent.exe", sums) == hb::toolbox::VerifyState::Unchecked);
+
+        // 13. default_recommended_apps has 14 companion apps & detect_recommended_app_exe works
+        const auto recs = hb::toolbox::default_recommended_apps();
+        CHECK(recs.size() == 14);
+        for (const auto& r : recs) {
+            CHECK(!r.id.empty());
+            CHECK(!r.name.empty());
+            CHECK(!r.category.empty());
+            CHECK(!r.homepage_url.empty());
+            CHECK(!r.exe_candidates.empty());
+        }
+        CHECK(hb::toolbox::detect_recommended_app_exe(recs[0], tmp / "none", tmp / "none2", src) == src);
+        const auto fake_7z = tmp / "7zFM.exe";
+        {
+            std::ofstream out(fake_7z, std::ios::binary);
+            out << "fake";
+        }
+        CHECK(hb::toolbox::detect_recommended_app_exe(recs[0], tmp / "none", tmp) == fake_7z);
 
         std::filesystem::remove_all(tmp, ec);
     }
