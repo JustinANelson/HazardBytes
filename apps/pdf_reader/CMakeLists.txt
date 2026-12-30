@@ -10,6 +10,7 @@ FetchContent_MakeAvailable(pdfium)
 
 add_library(hb_pdf_core STATIC
     core/src/document.cpp
+    core/src/annotations.cpp
 )
 
 target_include_directories(hb_pdf_core PUBLIC
@@ -38,6 +39,7 @@ hb_apply_win32_resources(hb_pdf "HazardBytes PDF" "Construction-document PDF vie
 
 add_executable(hb_pdf_tests
     tests/pdf_core_tests.cpp
+    tests/annotation_tests.cpp
 )
 
 target_link_libraries(hb_pdf_tests PRIVATE hb_pdf_core hb_common)

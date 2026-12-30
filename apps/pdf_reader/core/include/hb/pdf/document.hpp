@@ -64,6 +64,7 @@ const char* markup_kind_name(MarkupKind kind);
 
 struct MarkupItem {
     std::uint32_t id = 0;
+    std::string uid; // permanent identity across saves (PDF /NM)
     int page_index = 0;
     MarkupKind kind = MarkupKind::BoxRect;
     PdfRect rect{};
@@ -84,13 +85,16 @@ public:
     PdfDocument(const PdfDocument&) = delete;
     PdfDocument& operator=(const PdfDocument&) = delete;
 
-    bool open(const std::filesystem::path& path, std::string* error_out = nullptr);
+    // With import_markups, markups saved by HazardBytes become saved_markups() and are no longer drawn
+    // by render_page(). Annotations from other programs are always left in place and drawn.
+    bool open(const std::filesystem::path& path, std::string* error_out = nullptr, bool import_markups = true);
     void close();
     bool has_changed_on_disk() const;
 
     bool is_open() const noexcept { return doc_ != nullptr; }
     const std::filesystem::path& path() const noexcept { return path_; }
     int page_count() const;
+    const std::vector<MarkupItem>& saved_markups() const noexcept { return saved_markups_; }
     bool page_size_pts(int page_index, float& width, float& height) const;
 
     PageBitmap render_page(int page_index, float scale, int rotation_steps = 0) const;
@@ -102,6 +106,8 @@ public:
                                          int max_matches = 500) const;
     std::string extract_text_in_rect(int page_index, PdfRect pdf_rect) const;
 
+    // Writes markups as standard, editable PDF annotations, or burns them into the page if flatten.
+    // `markups` is the complete list: saved markups missing from it are deleted from the copy.
     bool save_copy(const std::filesystem::path& out_path,
                    const std::vector<MarkupItem>& markups,
                    std::string* error_out = nullptr,
@@ -124,10 +130,13 @@ public:
 private:
     void* doc_ = nullptr; // FPDF_DOCUMENT
     std::filesystem::path path_;
+    std::vector<MarkupItem> saved_markups_;
     std::vector<std::uint8_t> file_bytes_;
     std::filesystem::file_time_type loaded_mtime_{};
     bool has_loaded_mtime_ = false;
 };
+
+std::string make_markup_uid();
 
 // Pure geometry & comparison helpers (shared by UI canvas and PDF export)
 std::vector<std::pair<float, float>> generate_revision_cloud_points(PdfRect rect, float arc_radius = 10.0f);

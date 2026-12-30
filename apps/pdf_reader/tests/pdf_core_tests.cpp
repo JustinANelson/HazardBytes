@@ -20,6 +20,8 @@
         }                                                                                \
     } while (0)
 
+int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesystem::path& tmp);
+
 namespace {
 
 struct TestWriter : public FPDF_FILEWRITE {
@@ -349,6 +351,11 @@ int main(int argc, char** argv) {
         const auto [dx, dy] = hb::pdf::snap_point_ortho(0.0f, 0.0f, 50.0f, 48.0f);
         CHECK(std::fabs(dx - dy) < 0.01f);
         CHECK(std::string(hb::pdf::markup_kind_name(hb::pdf::MarkupKind::Callout)) == "Callout");
+    }
+
+    if (const int rc = run_annotation_tests(src_pdf, tmp); rc != 0) return rc;
+    if (argc >= 3 && std::string(argv[1]) == "--keep-annotated") {
+        std::filesystem::copy_file(tmp / "annots.pdf", argv[2], std::filesystem::copy_options::overwrite_existing, ec);
     }
 
     doc.close();

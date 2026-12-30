@@ -1,0 +1,284 @@
+// Markups must save as standard PDF annotations and come back as editable markups.
+// Compiled into hb_pdf_tests; called from main() in pdf_core_tests.cpp.
+
+#include "hb/pdf/document.hpp"
+
+#include "fpdf_annot.h"
+#include "fpdf_edit.h"
+#include "fpdf_save.h"
+#include "fpdfview.h"
+
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::cerr << "FAIL annotation_tests [" << __LINE__ << "]: " #cond << '\n';   \
+            return 1;                                                                    \
+        }                                                                                \
+    } while (0)
+
+namespace {
+
+struct FileWriter : public FPDF_FILEWRITE {
+    std::ofstream* stream = nullptr;
+};
+
+int write_cb(FPDF_FILEWRITE* self, const void* data, unsigned long size) {
+    auto* w = static_cast<FileWriter*>(self);
+    w->stream->write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    return static_cast<bool>(*w->stream) ? 1 : 0;
+}
+
+std::string get_string(FPDF_ANNOTATION a, const char* key) {
+    std::vector<FPDF_WCHAR> buf(4096, 0);
+    FPDFAnnot_GetStringValue(a, key, buf.data(), static_cast<unsigned long>(buf.size() * 2));
+    std::string out;
+    for (const FPDF_WCHAR c : buf) {
+        if (c == 0) break;
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+void set_string(FPDF_ANNOTATION a, const char* key, const std::string& value) {
+    std::vector<FPDF_WCHAR> w(value.begin(), value.end());
+    w.push_back(0);
+    FPDFAnnot_SetStringValue(a, key, w.data());
+}
+
+// Plays the part of another PDF editor: opens the file with plain PDFium, changes page 1, saves it.
+bool edit_externally(const std::filesystem::path& in_path, const std::filesystem::path& out_path,
+                     const std::function<void(FPDF_PAGE)>& edit) {
+    FPDF_DOCUMENT d = FPDF_LoadDocument(in_path.string().c_str(), nullptr);
+    if (d == nullptr) return false;
+    FPDF_PAGE p = FPDF_LoadPage(d, 0);
+    edit(p);
+    FPDF_ClosePage(p);
+    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+    FileWriter w{};
+    w.version = 1;
+    w.WriteBlock = write_cb;
+    w.stream = &out;
+    const bool ok = FPDF_SaveAsCopy(d, &w, 0) != 0;
+    FPDF_CloseDocument(d);
+    return ok;
+}
+
+int differing_pixels(const hb::pdf::PageBitmap& a, const hb::pdf::PageBitmap& b) {
+    if (a.width != b.width || a.height != b.height || a.empty()) return -1;
+    int n = 0;
+    for (std::size_t i = 0; i + 3 < a.bgra.size(); i += 4) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            if (std::abs(static_cast<int>(a.bgra[i + c]) - static_cast<int>(b.bgra[i + c])) > 24) {
+                ++n;
+                break;
+            }
+        }
+    }
+    return n;
+}
+
+bool close_to(float a, float b, float tol = 0.01f) { return std::fabs(a - b) < tol; }
+
+} // namespace
+
+int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesystem::path& tmp) {
+    using namespace hb::pdf;
+    std::string err;
+    PdfDocument doc;
+    CHECK(doc.open(src_pdf, &err));
+    CHECK(doc.saved_markups().empty());
+    const auto clean = doc.render_page(0, 1.0f);
+
+    std::vector<MarkupItem> ms;
+    ms.reserve(16); // add() returns references
+    auto add = [&](MarkupKind k, PdfRect r, const char* text) -> MarkupItem& {
+        MarkupItem m{};
+        m.kind = k;
+        m.rect = r;
+        m.text = text;
+        m.author = "Tester";
+        m.color_rgba = 0x2563EBFFu;
+        m.uid = make_markup_uid();
+        ms.push_back(std::move(m));
+        return ms.back();
+    };
+    add(MarkupKind::StampPaste, {310, 470, 540, 600}, "Pasted Section").stamp_bitmap =
+        doc.copy_region(0, {60, 125, 260, 255}, 2.0f);
+    add(MarkupKind::CommentNote, {520, 620, 540, 640}, "Paren ) ( and \\ slash \xE2\x9C\x93 >> endobj");
+    add(MarkupKind::TextBox, {330, 400, 500, 440}, "Line one\nLine two");
+    add(MarkupKind::Highlight, {76, 630, 230, 648}, "");
+    add(MarkupKind::BoxRect, {60, 680, 300, 730}, "");
+    add(MarkupKind::Arrow, {340, 640, 280, 690}, "");
+    add(MarkupKind::Freehand, {}, "").points = {{100, 200}, {140, 220.5f}, {180, 210}};
+    add(MarkupKind::RevisionCloud, {300, 280, 470, 360}, "Rev 2");
+    add(MarkupKind::MeasureLine, {60, 405, 280, 405}, "12'-0\"");
+    add(MarkupKind::AreaPolygon, {}, "100.0 sq ft").points = {{60, 430}, {220, 430}, {220, 540}, {60, 540}};
+    add(MarkupKind::CountPin, {188, 438, 210, 460}, "7");
+    add(MarkupKind::Callout, {300, 200, 380, 250}, "Check this");
+
+    const auto marked = tmp / "annots.pdf";
+    CHECK(doc.save_copy(marked, ms, &err));
+
+    // Every markup is a standard annotation of its proper type, not page content.
+    {
+        const std::map<std::string, FPDF_ANNOTATION_SUBTYPE> expected = {
+            {"Paste", FPDF_ANNOT_STAMP}, {"Comment", FPDF_ANNOT_TEXT}, {"Text", FPDF_ANNOT_FREETEXT},
+            {"Highlight", FPDF_ANNOT_HIGHLIGHT}, {"Box", FPDF_ANNOT_SQUARE}, {"Arrow", FPDF_ANNOT_LINE},
+            {"Ink", FPDF_ANNOT_INK}, {"Cloud", FPDF_ANNOT_POLYGON}, {"Measure", FPDF_ANNOT_LINE},
+            {"Area", FPDF_ANNOT_POLYGON}, {"Count", FPDF_ANNOT_CIRCLE}, {"Callout", FPDF_ANNOT_FREETEXT}};
+        FPDF_DOCUMENT d = FPDF_LoadDocument(marked.string().c_str(), nullptr);
+        CHECK(d != nullptr);
+        FPDF_PAGE p = FPDF_LoadPage(d, 0);
+        CHECK(FPDFPage_GetAnnotCount(p) == 12);
+        for (int i = 0; i < 12; ++i) {
+            FPDF_ANNOTATION a = FPDFPage_GetAnnot(p, i);
+            const auto it = expected.find(get_string(a, "Subj"));
+            CHECK(it != expected.end());
+            CHECK(FPDFAnnot_GetSubtype(a) == it->second);
+            CHECK(!FPDFAnnot_HasKey(a, "HBIdx"));
+            CHECK(get_string(a, "T") == "Tester");
+            CHECK(it->second == FPDF_ANNOT_TEXT || FPDFAnnot_HasKey(a, "AP"));
+            FPDFPage_CloseAnnot(a);
+        }
+        FPDF_ClosePage(p);
+        FPDF_CloseDocument(d);
+    }
+
+    // They come back equal and editable, and are lifted out of the rendered page.
+    PdfDocument re;
+    CHECK(re.open(marked, &err));
+    const auto& got = re.saved_markups();
+    CHECK(got.size() == ms.size());
+    for (std::size_t i = 0; i < ms.size(); ++i) {
+        const auto& a = ms[i];
+        const auto& b = got[i];
+        CHECK(a.kind == b.kind);
+        CHECK(a.uid == b.uid);
+        CHECK(a.text == b.text);
+        CHECK(a.author == b.author);
+        CHECK(a.color_rgba == b.color_rgba);
+        CHECK(close_to(a.stroke_width, b.stroke_width) && close_to(a.font_size, b.font_size));
+        CHECK(a.points.size() == b.points.size());
+        for (std::size_t k = 0; k < a.points.size(); ++k) {
+            CHECK(close_to(a.points[k].first, b.points[k].first) && close_to(a.points[k].second, b.points[k].second));
+        }
+        if (a.points.empty()) {
+            CHECK(close_to(a.rect.left, b.rect.left) && close_to(a.rect.top, b.rect.top));
+            CHECK(close_to(a.rect.right, b.rect.right) && close_to(a.rect.bottom, b.rect.bottom));
+        }
+        CHECK(a.stamp_bitmap.empty() == b.stamp_bitmap.empty());
+        CHECK(a.stamp_bitmap.empty() || differing_pixels(a.stamp_bitmap, b.stamp_bitmap) == 0);
+    }
+    CHECK(differing_pixels(clean, re.render_page(0, 1.0f)) == 0);
+
+    // Annotated and flattened copies look the same (comment icons vary by viewer, so leave them out).
+    auto no_comment = ms;
+    no_comment.erase(no_comment.begin() + 1);
+    CHECK(doc.save_copy(tmp / "nc.pdf", no_comment, &err));
+    CHECK(re.save_copy(tmp / "nc_flat.pdf", no_comment, &err, true));
+    PdfDocument nc, ncf;
+    CHECK(nc.open(tmp / "nc.pdf", &err, false));
+    CHECK(ncf.open(tmp / "nc_flat.pdf", &err));
+    CHECK(ncf.saved_markups().empty());
+    const auto nc_bmp = nc.render_page(0, 1.0f);
+    CHECK(differing_pixels(clean, nc_bmp) > 2000);
+    const int flat_diff = differing_pixels(nc_bmp, ncf.render_page(0, 1.0f));
+    std::cout << "annotated vs flattened: " << flat_diff << " pixels differ\n";
+    CHECK(flat_diff >= 0 && flat_diff < 200);
+
+    // Edit, delete and save again: no duplicates, no leftovers.
+    auto edited = got;
+    edited.erase(edited.begin()); // the pasted section
+    edited[1].text = "Changed";   // the text box
+    CHECK(re.save_copy(tmp / "second.pdf", edited, &err));
+    PdfDocument re2;
+    CHECK(re2.open(tmp / "second.pdf", &err));
+    CHECK(re2.saved_markups().size() == 11);
+    int changed = 0;
+    for (const auto& m : re2.saved_markups()) changed += m.text == "Changed" ? 1 : 0;
+    CHECK(changed == 1);
+    CHECK(re2.save_copy(tmp / "none.pdf", {}, &err));
+    PdfDocument none;
+    CHECK(none.open(tmp / "none.pdf", &err));
+    CHECK(none.saved_markups().empty());
+    CHECK(differing_pixels(clean, none.render_page(0, 1.0f)) == 0);
+    CHECK(re2.save_copy(tmp / "second.pdf", re2.saved_markups(), &err)); // over the open file
+
+    // Another editor moves the box, retypes the comment, and adds an annotation of its own.
+    CHECK(edit_externally(marked, tmp / "external.pdf", [](FPDF_PAGE p) {
+        for (int i = 0; i < FPDFPage_GetAnnotCount(p); ++i) {
+            FPDF_ANNOTATION a = FPDFPage_GetAnnot(p, i);
+            const std::string subj = get_string(a, "Subj");
+            if (subj == "Box") {
+                FS_RECTF r{};
+                FPDFAnnot_GetRect(a, &r);
+                r.left += 50;
+                r.right += 50;
+                r.top -= 20;
+                r.bottom -= 20;
+                FPDFAnnot_SetRect(a, &r);
+            } else if (subj == "Comment") {
+                set_string(a, "Contents", "Reviewed");
+                set_string(a, "OtherAppData", "kept");
+            }
+            FPDFPage_CloseAnnot(a);
+        }
+        FPDF_ANNOTATION theirs = FPDFPage_CreateAnnot(p, FPDF_ANNOT_SQUARE);
+        const FS_RECTF r{400, 150, 450, 100};
+        FPDFAnnot_SetRect(theirs, &r);
+        set_string(theirs, "Contents", "Not ours");
+        FPDFPage_CloseAnnot(theirs);
+    }));
+    PdfDocument ext;
+    CHECK(ext.open(tmp / "external.pdf", &err));
+    CHECK(ext.saved_markups().size() == 12); // theirs is not claimed
+    for (const auto& m : ext.saved_markups()) {
+        if (m.kind == MarkupKind::BoxRect) {
+            CHECK(close_to(m.rect.left, 110, 0.1f) && close_to(m.rect.right, 350, 0.1f));
+            CHECK(close_to(m.rect.bottom, 660, 0.1f) && close_to(m.rect.top, 710, 0.1f));
+        }
+        if (m.kind == MarkupKind::CommentNote) CHECK(m.text == "Reviewed");
+    }
+    CHECK(ext.save_copy(tmp / "external2.pdf", ext.saved_markups(), &err));
+    {
+        FPDF_DOCUMENT d = FPDF_LoadDocument((tmp / "external2.pdf").string().c_str(), nullptr);
+        CHECK(d != nullptr);
+        FPDF_PAGE p = FPDF_LoadPage(d, 0);
+        CHECK(FPDFPage_GetAnnotCount(p) == 13);
+        int theirs = 0, kept = 0;
+        for (int i = 0; i < 13; ++i) {
+            FPDF_ANNOTATION a = FPDFPage_GetAnnot(p, i);
+            theirs += get_string(a, "Contents") == "Not ours" ? 1 : 0;
+            kept += get_string(a, "OtherAppData") == "kept" ? 1 : 0; // unchanged markups keep foreign data
+            FPDFPage_CloseAnnot(a);
+        }
+        FPDF_ClosePage(p);
+        FPDF_CloseDocument(d);
+        CHECK(theirs == 1 && kept == 1);
+    }
+
+    // Extracting and merging pages must not lose markups.
+    CHECK(re.extract_pages("1", tmp / "ex.pdf", &err));
+    PdfDocument ex;
+    CHECK(ex.open(tmp / "ex.pdf", &err));
+    CHECK(ex.saved_markups().size() == 12);
+    CHECK(re.merge_with_pdf(marked, tmp / "mg.pdf", &err));
+    PdfDocument mg;
+    CHECK(mg.open(tmp / "mg.pdf", &err));
+    CHECK(mg.saved_markups().size() == 24);
+
+    // A save that cannot be written reports failure.
+    CHECK(!doc.save_copy(tmp / "no_such_dir" / "x.pdf", ms, &err));
+    CHECK(!std::filesystem::exists(tmp / "annots.pdf.part"));
+    return 0;
+}

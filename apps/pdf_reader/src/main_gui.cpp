@@ -392,9 +392,17 @@ struct PdfAppState {
         }
         clear_caches();
         clear_stamp_textures();
-        markups.clear();
-        area_draft_pts.clear();
+        undo_stack.clear();
+        redo_stack.clear();
+        markups = doc.saved_markups();
         next_count_num = 1;
+        for (auto& m : markups) {
+            m.id = next_markup_id++;
+            if (m.kind == hb::pdf::MarkupKind::CountPin) {
+                next_count_num = std::max(next_count_num, std::atoi(m.text.c_str()) + 1);
+            }
+        }
+        area_draft_pts.clear();
         disk_changed_banner = false;
         selected_markup_id = 0;
         unsaved_changes = false;
@@ -409,8 +417,37 @@ struct PdfAppState {
         custom_bookmarks = hb::pdf::load_custom_bookmarks(p);
         search_matches.clear();
         active_match_idx = -1;
-        show_toast("Opened " + p.filename().string() + " (" + std::to_string(doc.page_count()) + " pages)");
+        show_toast("Opened " + p.filename().string() + " (" + std::to_string(doc.page_count()) + " pages" +
+                   (markups.empty() ? "" : ", " + std::to_string(markups.size()) + " editable markups") + ")");
         return true;
+    }
+
+    // Reloads a file that changed on disk. Unsaved work wins over the disk version of the same
+    // markup; markups someone else added in the meantime are brought in.
+    bool reload_file() {
+        const auto p = doc.path();
+        const bool had_unsaved = unsaved_changes;
+        const auto mine = markups;
+        std::vector<std::string> known;
+        for (const auto& m : doc.saved_markups()) known.push_back(m.uid);
+        for (const auto& m : mine) known.push_back(m.uid);
+        if (!open_file(p)) return false;
+        if (had_unsaved) {
+            const auto disk = std::move(markups);
+            markups = mine;
+            for (const auto& m : disk) {
+                if (std::find(known.begin(), known.end(), m.uid) == known.end()) markups.push_back(m);
+            }
+            unsaved_changes = true;
+        }
+        return true;
+    }
+
+    // Gives new markups their permanent identity, so the saved copy and this session agree on it.
+    void name_markups() {
+        for (auto& m : markups) {
+            if (m.uid.empty()) m.uid = hb::pdf::make_markup_uid();
+        }
     }
 
     void go_to_page(int idx) {
@@ -878,6 +915,7 @@ int main(int argc, char** argv) {
         }
         if (std::string sp = take_pick(app.save_pick); !sp.empty() && app.doc.is_open()) {
             std::string err;
+            app.name_markups();
             app.show_toast(app.doc.save_copy(fs_path_from_utf8(sp), app.markups, &err, false)
                                ? ("Saved PDF: " + sp)
                                : ("Save failed: " + err));
@@ -894,7 +932,7 @@ int main(int argc, char** argv) {
         }
         if (std::string cp = take_pick(app.compare_pick); !cp.empty()) {
             std::string err;
-            if (app.compare_doc.open(fs_path_from_utf8(cp), &err)) {
+            if (app.compare_doc.open(fs_path_from_utf8(cp), &err, false)) {
                 app.clear_caches();
                 app.pinned_page = std::min(app.current_page, std::max(0, app.compare_doc.page_count() - 1));
                 app.diff_overlay = true;
@@ -1042,8 +1080,13 @@ int main(int argc, char** argv) {
             ImGui::BeginDisabled(!app.doc.is_open());
             if (ImGui::Button(app.unsaved_changes ? "Save *" : "Save")) {
                 static constexpr SDL_DialogFileFilter kPdfFilter[] = {{"PDF files", "pdf"}, {"All files", "*"}};
-                std::string def = app.doc.path().stem().string() + "_marked.pdf";
+                std::string def = app.doc.path().stem().string();
+                if (!def.ends_with("_marked")) def += "_marked";
+                def += ".pdf";
                 SDL_ShowSaveFileDialog(on_path_picked, &app.save_pick, window, kPdfFilter, 2, def.c_str());
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Saves markups as standard PDF annotations, editable here and in other PDF editors");
             }
             ImGui::SameLine(0.0f, 4.0f);
             if (ImGui::Button("Flatten")) {
@@ -1154,18 +1197,15 @@ int main(int argc, char** argv) {
                 ImGui::PushStyleColor(ImGuiCol_Button, hb::ui::kHazardAmber);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
                 if (ImGui::Button("Reload")) {
-                    const auto p = app.doc.path();
                     const int keep_pg = app.current_page;
                     const float keep_z = app.zoom;
                     const float keep_px = app.pan_x, keep_py = app.pan_y;
-                    const auto keep_m = app.markups;
-                    if (app.open_file(p)) {
+                    if (app.reload_file()) {
                         app.go_to_page(keep_pg);
                         app.zoom = keep_z;
                         app.pan_x = keep_px;
                         app.pan_y = keep_py;
                         app.request_fit_page = false;
-                        app.markups = keep_m;
                     }
                 }
                 ImGui::PopStyleColor(2);

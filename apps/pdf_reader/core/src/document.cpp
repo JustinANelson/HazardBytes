@@ -1,6 +1,8 @@
 #include "hb/pdf/document.hpp"
 #include "hb/image_io.hpp"
 
+#include "annotations.hpp"
+
 #include "fpdf_annot.h"
 #include "fpdf_doc.h"
 #include "fpdf_edit.h"
@@ -17,6 +19,8 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <random>
+#include <set>
 #include <sstream>
 
 namespace hb::pdf {
@@ -61,19 +65,19 @@ const char* markup_kind_name(MarkupKind kind) {
     return "Markup";
 }
 
-namespace {
+namespace detail {
 
-std::mutex g_pdfium_mutex;
-int g_pdfium_refs = 0;
+static std::mutex g_pdfium_mutex;
+static int g_pdfium_refs = 0;
 
-void acquire_pdfium() {
+static void acquire_pdfium() {
     std::lock_guard<std::mutex> lock(g_pdfium_mutex);
     if (g_pdfium_refs++ == 0) {
         FPDF_InitLibrary();
     }
 }
 
-void release_pdfium() {
+static void release_pdfium() {
     std::lock_guard<std::mutex> lock(g_pdfium_mutex);
     if (g_pdfium_refs > 0 && --g_pdfium_refs == 0) {
         FPDF_DestroyLibrary();
@@ -163,7 +167,7 @@ void unpack_rgba(std::uint32_t rgba, unsigned int& r, unsigned int& g, unsigned 
     a = rgba & 0xFFu;
 }
 
-void read_bookmarks_recursive(FPDF_DOCUMENT doc,
+static void read_bookmarks_recursive(FPDF_DOCUMENT doc,
                               FPDF_BOOKMARK parent,
                               int depth,
                               std::vector<BookmarkItem>& out) {
@@ -190,25 +194,60 @@ void read_bookmarks_recursive(FPDF_DOCUMENT doc,
     }
 }
 
-struct StreamWriter : public FPDF_FILEWRITE {
-    std::ofstream* stream = nullptr;
-    bool ok = true;
+struct BufferWriter : public FPDF_FILEWRITE {
+    std::vector<std::uint8_t> bytes;
 };
 
-int write_block_callback(FPDF_FILEWRITE* pThis, const void* pData, unsigned long size) {
-    auto* w = static_cast<StreamWriter*>(pThis);
-    if (w == nullptr || w->stream == nullptr || !w->ok) {
-        return 0;
-    }
-    w->stream->write(static_cast<const char*>(pData), static_cast<std::streamsize>(size));
-    if (!(*w->stream)) {
-        w->ok = false;
-        return 0;
-    }
+static int write_block_callback(FPDF_FILEWRITE* pThis, const void* pData, unsigned long size) {
+    auto* w = static_cast<BufferWriter*>(pThis);
+    const auto* p = static_cast<const std::uint8_t*>(pData);
+    w->bytes.insert(w->bytes.end(), p, p + size);
     return 1;
 }
 
-void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m) {
+static bool serialize(FPDF_DOCUMENT doc, std::vector<std::uint8_t>& out) {
+    BufferWriter writer{};
+    writer.version = 1;
+    writer.WriteBlock = write_block_callback;
+    if (!FPDF_SaveAsCopy(doc, &writer, 0) || writer.bytes.empty()) return false;
+    out = std::move(writer.bytes);
+    return true;
+}
+
+// Writes to a temporary file first so a failed save never damages an existing PDF.
+static bool write_file_atomic(const std::filesystem::path& out_path,
+                              const std::vector<std::uint8_t>& bytes,
+                              std::string* error_out) {
+    std::filesystem::path part = out_path;
+    part += ".part";
+    std::error_code ec;
+    {
+        std::ofstream out(part, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.flush();
+        if (!out) {
+            out.close();
+            std::filesystem::remove(part, ec);
+            if (error_out != nullptr) *error_out = "Unable to write output file.";
+            return false;
+        }
+    }
+    std::filesystem::rename(part, out_path, ec);
+    if (ec) {
+        const std::string reason = ec.message();
+        std::filesystem::remove(part, ec);
+        if (error_out != nullptr) *error_out = "Unable to replace output file (is it open in another program?): " + reason;
+        return false;
+    }
+    return true;
+}
+
+static FPDF_DOCUMENT load_scratch(std::vector<std::uint8_t>& bytes) {
+    return FPDF_LoadMemDocument(bytes.data(), static_cast<int>(bytes.size()), nullptr);
+}
+
+void build_markup_objects(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m,
+                          const std::function<void(FPDF_PAGEOBJECT)>& emit) {
     unsigned int r = 225, g = 29, b = 72, a = 255;
     unpack_rgba(m.color_rgba, r, g, b, a);
     const PdfRect nr = m.rect.normalized();
@@ -229,7 +268,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
             if (img != nullptr) {
                 FPDFImageObj_SetBitmap(&page, 1, img, bmp);
                 FPDFImageObj_SetMatrix(img, nr.width(), 0.0f, 0.0f, nr.height(), nr.left, nr.bottom);
-                FPDFPage_InsertObject(page, img);
+                emit(img);
             }
             FPDFBitmap_Destroy(bmp);
             break;
@@ -250,32 +289,15 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                         FPDFText_SetText(txt, wline.data());
                         FPDFPageObj_SetFillColor(txt, r, g, b, a);
                         FPDFPageObj_Transform(txt, 1.0, 0.0, 0.0, 1.0, nr.left, y_pos);
-                        FPDFPage_InsertObject(page, txt);
+                        emit(txt);
                     }
                 }
                 y_pos -= m.font_size * 1.25f;
             }
             break;
         }
-        case MarkupKind::CommentNote: {
-            FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(page, FPDF_ANNOT_TEXT);
-            if (annot != nullptr) {
-                FS_RECTF ar{nr.left, nr.top, nr.left + 20.0f, nr.top - 20.0f};
-                if (ar.bottom > ar.top) std::swap(ar.bottom, ar.top);
-                FPDFAnnot_SetRect(annot, &ar);
-                FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_Color, r, g, b, 255);
-                if (!m.text.empty()) {
-                    auto wtxt = utf8_to_utf16(m.text);
-                    FPDFAnnot_SetStringValue(annot, "Contents", wtxt.data());
-                }
-                if (!m.author.empty()) {
-                    auto wauth = utf8_to_utf16(m.author);
-                    FPDFAnnot_SetStringValue(annot, "T", wauth.data());
-                }
-                FPDFPage_CloseAnnot(annot);
-            }
-            break;
-        }
+        case MarkupKind::CommentNote:
+            break; // always an annotation; viewers draw their own icon
         case MarkupKind::Highlight: {
             if (nr.width() < 0.5f || nr.height() < 0.5f) {
                 break;
@@ -284,7 +306,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
             if (obj != nullptr) {
                 FPDFPageObj_SetFillColor(obj, r, g, b, 96);
                 FPDFPath_SetDrawMode(obj, FPDF_FILLMODE_WINDING, 0);
-                FPDFPage_InsertObject(page, obj);
+                emit(obj);
             }
             break;
         }
@@ -297,7 +319,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                 FPDFPageObj_SetStrokeColor(obj, r, g, b, a);
                 FPDFPageObj_SetStrokeWidth(obj, m.stroke_width);
                 FPDFPath_SetDrawMode(obj, FPDF_FILLMODE_NONE, 1);
-                FPDFPage_InsertObject(page, obj);
+                emit(obj);
             }
             break;
         }
@@ -328,7 +350,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                 FPDFPath_SetDrawMode(path, FPDF_FILLMODE_NONE, 1);
                 FPDFPageObj_SetStrokeColor(path, r, g, b, a);
                 FPDFPageObj_SetStrokeWidth(path, m.stroke_width);
-                FPDFPage_InsertObject(page, path);
+                emit(path);
             }
             break;
         }
@@ -344,7 +366,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                 FPDFPath_SetDrawMode(path, FPDF_FILLMODE_NONE, 1);
                 FPDFPageObj_SetStrokeColor(path, r, g, b, a);
                 FPDFPageObj_SetStrokeWidth(path, m.stroke_width);
-                FPDFPage_InsertObject(page, path);
+                emit(path);
             }
             break;
         }
@@ -363,7 +385,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                 FPDFPath_SetDrawMode(path, FPDF_FILLMODE_NONE, 1);
                 FPDFPageObj_SetStrokeColor(path, r, g, b, a);
                 FPDFPageObj_SetStrokeWidth(path, m.stroke_width);
-                FPDFPage_InsertObject(page, path);
+                emit(path);
             }
             break;
         }
@@ -392,7 +414,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                 FPDFPath_SetDrawMode(path, FPDF_FILLMODE_NONE, 1);
                 FPDFPageObj_SetStrokeColor(path, r, g, b, a);
                 FPDFPageObj_SetStrokeWidth(path, m.stroke_width);
-                FPDFPage_InsertObject(page, path);
+                emit(path);
             }
             if (!m.text.empty()) {
                 FPDF_PAGEOBJECT txt = FPDFPageObj_NewTextObj(doc, "Helvetica", std::max(10.0f, m.font_size));
@@ -403,7 +425,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                     const float mx = (x0 + x1) * 0.5f + nx * (tick + 3.0f);
                     const float my = (y0 + y1) * 0.5f + ny * (tick + 3.0f);
                     FPDFPageObj_Transform(txt, 1.0, 0.0, 0.0, 1.0, mx, my);
-                    FPDFPage_InsertObject(page, txt);
+                    emit(txt);
                 }
             }
             break;
@@ -420,7 +442,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                 FPDFPageObj_SetStrokeColor(path, r, g, b, a);
                 FPDFPageObj_SetStrokeWidth(path, m.stroke_width);
                 FPDFPath_SetDrawMode(path, FPDF_FILLMODE_WINDING, 1);
-                FPDFPage_InsertObject(page, path);
+                emit(path);
             }
             if (!m.text.empty()) {
                 float cx = 0.0f, cy = 0.0f;
@@ -433,7 +455,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                     FPDFText_SetText(txt, wtxt.data());
                     FPDFPageObj_SetFillColor(txt, r, g, b, 255);
                     FPDFPageObj_Transform(txt, 1.0, 0.0, 0.0, 1.0, cx - 28.0f, cy);
-                    FPDFPage_InsertObject(page, txt);
+                    emit(txt);
                 }
             }
             break;
@@ -455,7 +477,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                 FPDFPageObj_SetStrokeColor(circle, 255, 255, 255, 255);
                 FPDFPageObj_SetStrokeWidth(circle, 1.2f);
                 FPDFPath_SetDrawMode(circle, FPDF_FILLMODE_WINDING, 1);
-                FPDFPage_InsertObject(page, circle);
+                emit(circle);
             }
             if (!m.text.empty()) {
                 const float fsz = std::max(8.5f, rad * 0.95f);
@@ -465,7 +487,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                     FPDFText_SetText(txt, wtxt.data());
                     FPDFPageObj_SetFillColor(txt, 255, 255, 255, 255);
                     FPDFPageObj_Transform(txt, 1.0, 0.0, 0.0, 1.0, cx - fsz * 0.35f * static_cast<float>(m.text.size()), cy - fsz * 0.32f);
-                    FPDFPage_InsertObject(page, txt);
+                    emit(txt);
                 }
             }
             break;
@@ -489,7 +511,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                     FPDFPath_SetDrawMode(path, FPDF_FILLMODE_NONE, 1);
                     FPDFPageObj_SetStrokeColor(path, r, g, b, a);
                     FPDFPageObj_SetStrokeWidth(path, m.stroke_width);
-                    FPDFPage_InsertObject(page, path);
+                    emit(path);
                 }
             }
             if (!m.text.empty()) {
@@ -499,7 +521,7 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                     FPDFText_SetText(txt, wtxt.data());
                     FPDFPageObj_SetFillColor(txt, r, g, b, a);
                     FPDFPageObj_Transform(txt, 1.0, 0.0, 0.0, 1.0, tx + 4.0f, ty + 2.0f);
-                    FPDFPage_InsertObject(page, txt);
+                    emit(txt);
                 }
             }
             break;
@@ -507,7 +529,56 @@ void apply_markup_to_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
     }
 }
 
-} // namespace
+// Draws the markup into the page content itself. Used for flattened PDFs and PNG export.
+static void burn_markup_into_page(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m) {
+    if (m.kind == MarkupKind::CommentNote) {
+        unsigned int r = 0, g = 0, b = 0, a = 0;
+        unpack_rgba(m.color_rgba, r, g, b, a);
+        const PdfRect nr = m.rect.normalized();
+        FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(page, FPDF_ANNOT_TEXT);
+        if (annot != nullptr) {
+            FS_RECTF ar{nr.left, nr.top, nr.left + 20.0f, nr.top - 20.0f};
+            if (ar.bottom > ar.top) std::swap(ar.bottom, ar.top);
+            FPDFAnnot_SetRect(annot, &ar);
+            FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_Color, r, g, b, 255);
+            if (!m.text.empty()) {
+                auto wtxt = utf8_to_utf16(m.text);
+                FPDFAnnot_SetStringValue(annot, "Contents", wtxt.data());
+            }
+            if (!m.author.empty()) {
+                auto wauth = utf8_to_utf16(m.author);
+                FPDFAnnot_SetStringValue(annot, "T", wauth.data());
+            }
+            FPDFPage_CloseAnnot(annot);
+        }
+        return;
+    }
+    build_markup_objects(doc, page, m, [page](FPDF_PAGEOBJECT obj) { FPDFPage_InsertObject(page, obj); });
+}
+
+// Removes HazardBytes markups from a page. `keep` is asked about each one first.
+static void remove_saved_markups(FPDF_DOCUMENT doc, FPDF_PAGE page, int page_index,
+                                 const std::function<bool(const MarkupItem&)>& keep) {
+    for (int i = FPDFPage_GetAnnotCount(page) - 1; i >= 0; --i) {
+        FPDF_ANNOTATION annot = FPDFPage_GetAnnot(page, i);
+        if (annot == nullptr) continue;
+        MarkupItem m{};
+        const bool ours = read_markup_annotation(doc, page, annot, page_index, m);
+        FPDFPage_CloseAnnot(annot);
+        if (ours && !keep(m)) FPDFPage_RemoveAnnot(page, i);
+    }
+}
+
+} // namespace detail
+
+using namespace detail;
+
+std::string make_markup_uid() {
+    static std::mt19937_64 rng{(static_cast<std::uint64_t>(std::random_device{}()) << 32) ^ std::random_device{}()};
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "hb-%016llx", static_cast<unsigned long long>(rng()));
+    return buf;
+}
 
 PdfDocument::PdfDocument() {
     acquire_pdfium();
@@ -518,7 +589,7 @@ PdfDocument::~PdfDocument() {
     release_pdfium();
 }
 
-bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out) {
+bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out, bool import_markups) {
     close();
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) {
@@ -555,6 +626,21 @@ bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out
     std::error_code mt_ec;
     loaded_mtime_ = std::filesystem::last_write_time(path, mt_ec);
     has_loaded_mtime_ = !mt_ec;
+
+    if (import_markups && may_contain_markups(file_bytes_)) {
+        const int pages = FPDF_GetPageCount(d);
+        for (int pi = 0; pi < pages; ++pi) {
+            FPDF_PAGE page = FPDF_LoadPage(d, pi);
+            if (page == nullptr) continue;
+            const std::size_t first = saved_markups_.size();
+            remove_saved_markups(d, page, pi, [this](const MarkupItem& m) {
+                saved_markups_.push_back(m);
+                return false;
+            });
+            std::reverse(saved_markups_.begin() + static_cast<std::ptrdiff_t>(first), saved_markups_.end());
+            FPDF_ClosePage(page);
+        }
+    }
     return true;
 }
 
@@ -564,6 +650,7 @@ void PdfDocument::close() {
         doc_ = nullptr;
     }
     file_bytes_.clear();
+    saved_markups_.clear();
     path_.clear();
     has_loaded_mtime_ = false;
 }
@@ -811,9 +898,10 @@ bool PdfDocument::export_page_png(int page_index,
         return false;
     }
 
+    remove_saved_markups(tmp_doc, page, page_index, [](const MarkupItem&) { return false; });
     for (const auto& m : markups) {
         if (m.page_index == page_index) {
-            apply_markup_to_page(tmp_doc, page, m);
+            burn_markup_into_page(tmp_doc, page, m);
         }
     }
     FPDFPage_GenerateContent(page);
@@ -865,51 +953,71 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
     }
 
     std::map<int, std::vector<const MarkupItem*>> by_page;
-    for (const auto& m : markups) {
-        by_page[m.page_index].push_back(&m);
-    }
+    for (const auto& m : saved_markups_) by_page[m.page_index]; // may need removing even if none are left
+    for (const auto& m : markups) by_page[m.page_index].push_back(&m);
 
     const int pages = FPDF_GetPageCount(save_doc);
-    for (const auto& [pi, list] : by_page) {
+    std::vector<MarkupItem> named; // copies given a uid; reserved so pointers stay valid
+    named.reserve(markups.size());
+    std::vector<const MarkupItem*> created;
+    bool ok = true;
+    for (auto& [pi, list] : by_page) {
         if (pi < 0 || pi >= pages) {
             continue;
         }
         FPDF_PAGE page = FPDF_LoadPage(save_doc, pi);
         if (page == nullptr) {
-            continue;
+            ok = false;
+            break;
         }
+        // Keep the original annotation of any markup that has not changed, along with whatever other
+        // programs attached to it (replies, review status).
+        remove_saved_markups(save_doc, page, pi, [&list = list, flatten](const MarkupItem& old) {
+            if (flatten) return false;
+            const auto it = std::find_if(list.begin(), list.end(),
+                                         [&](const MarkupItem* m) { return same_markup(*m, old); });
+            if (it == list.end()) return false;
+            list.erase(it);
+            return true;
+        });
         for (const MarkupItem* m : list) {
-            apply_markup_to_page(save_doc, page, *m);
+            if (flatten) {
+                burn_markup_into_page(save_doc, page, *m);
+                continue;
+            }
+            if (m->uid.empty()) {
+                named.push_back(*m);
+                named.back().uid = make_markup_uid();
+                m = &named.back();
+            }
+            if (create_markup_annotation(save_doc, page, *m, created.size())) created.push_back(m);
         }
-        FPDFPage_GenerateContent(page);
         if (flatten) {
+            FPDFPage_GenerateContent(page);
             FPDFPage_Flatten(page, FLAT_PRINT);
             FPDFPage_GenerateContent(page);
         }
         FPDF_ClosePage(page);
     }
 
-    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        FPDF_CloseDocument(save_doc);
-        if (error_out != nullptr) *error_out = "Unable to open output file for writing.";
-        return false;
-    }
-
-    StreamWriter writer{};
-    writer.version = 1;
-    writer.WriteBlock = write_block_callback;
-    writer.stream = &out;
-
-    const FPDF_BOOL ok = FPDF_SaveAsCopy(save_doc, &writer, 0);
-    out.flush();
+    std::vector<std::uint8_t> bytes;
+    ok = ok && serialize(save_doc, bytes);
     FPDF_CloseDocument(save_doc);
-
-    if (!ok || !writer.ok || !out) {
+    if (!ok) {
         if (error_out != nullptr) *error_out = "PDFium failed while writing saved PDF.";
         return false;
     }
-    return true;
+
+    // Without this step the markups are still correct-looking, movable stamps, so failure is not fatal.
+    std::vector<std::uint8_t> upgraded = bytes;
+    if (upgrade_annotations(upgraded, created)) {
+        if (FPDF_DOCUMENT check = load_scratch(upgraded); check != nullptr) {
+            const bool intact = FPDF_GetPageCount(check) == pages;
+            FPDF_CloseDocument(check);
+            if (intact) bytes = std::move(upgraded);
+        }
+    }
+    return write_file_atomic(out_path, bytes, error_out);
 }
 
 bool PdfDocument::extract_pages(std::string_view page_range,
@@ -919,38 +1027,33 @@ bool PdfDocument::extract_pages(std::string_view page_range,
         if (error_out != nullptr) *error_out = "No document open.";
         return false;
     }
-    FPDF_DOCUMENT dest = FPDF_CreateNewDocument();
+    // Read the original bytes: saved markups have been lifted out of the live document.
+    std::vector<std::uint8_t> scratch = file_bytes_;
+    FPDF_DOCUMENT src = load_scratch(scratch);
+    FPDF_DOCUMENT dest = src != nullptr ? FPDF_CreateNewDocument() : nullptr;
     if (dest == nullptr) {
+        if (src != nullptr) FPDF_CloseDocument(src);
         if (error_out != nullptr) *error_out = "Failed to create output PDF.";
         return false;
     }
     const std::string range_str(page_range);
     const char* range_cstr = range_str.empty() ? nullptr : range_str.c_str();
-    const FPDF_BOOL imp = FPDF_ImportPages(dest, static_cast<FPDF_DOCUMENT>(doc_), range_cstr, 0);
+    const FPDF_BOOL imp = FPDF_ImportPages(dest, src, range_cstr, 0);
+    FPDF_CloseDocument(src);
     if (!imp || FPDF_GetPageCount(dest) <= 0) {
         FPDF_CloseDocument(dest);
         if (error_out != nullptr) *error_out = "Invalid page range or failed to import pages.";
         return false;
     }
 
-    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        FPDF_CloseDocument(dest);
-        if (error_out != nullptr) *error_out = "Unable to open output file.";
-        return false;
-    }
-    StreamWriter writer{};
-    writer.version = 1;
-    writer.WriteBlock = write_block_callback;
-    writer.stream = &out;
-    const FPDF_BOOL ok = FPDF_SaveAsCopy(dest, &writer, 0);
-    out.flush();
+    std::vector<std::uint8_t> bytes;
+    const bool ok = serialize(dest, bytes);
     FPDF_CloseDocument(dest);
-    if (!ok || !writer.ok || !out) {
+    if (!ok) {
         if (error_out != nullptr) *error_out = "Failed while saving extracted PDF.";
         return false;
     }
-    return true;
+    return write_file_atomic(out_path, bytes, error_out);
 }
 
 bool PdfDocument::merge_with_pdf(const std::filesystem::path& append_pdf_path,
@@ -984,8 +1087,11 @@ bool PdfDocument::merge_with_pdf(const std::filesystem::path& append_pdf_path,
     }
 
     FPDF_DOCUMENT dest = FPDF_CreateNewDocument();
-    const int base_pages = FPDF_GetPageCount(static_cast<FPDF_DOCUMENT>(doc_));
-    const FPDF_BOOL ok1 = FPDF_ImportPages(dest, static_cast<FPDF_DOCUMENT>(doc_), nullptr, 0);
+    std::vector<std::uint8_t> scratch = file_bytes_; // original bytes, saved markups included
+    FPDF_DOCUMENT src = load_scratch(scratch);
+    const int base_pages = src != nullptr ? FPDF_GetPageCount(src) : 0;
+    const FPDF_BOOL ok1 = src != nullptr && FPDF_ImportPages(dest, src, nullptr, 0);
+    if (src != nullptr) FPDF_CloseDocument(src);
     const FPDF_BOOL ok2 = FPDF_ImportPages(dest, other, nullptr, base_pages);
     FPDF_CloseDocument(other);
 
@@ -995,24 +1101,14 @@ bool PdfDocument::merge_with_pdf(const std::filesystem::path& append_pdf_path,
         return false;
     }
 
-    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        FPDF_CloseDocument(dest);
-        if (error_out != nullptr) *error_out = "Unable to open merged output file.";
-        return false;
-    }
-    StreamWriter writer{};
-    writer.version = 1;
-    writer.WriteBlock = write_block_callback;
-    writer.stream = &out;
-    const FPDF_BOOL ok = FPDF_SaveAsCopy(dest, &writer, 0);
-    out.flush();
+    std::vector<std::uint8_t> bytes;
+    const bool ok = serialize(dest, bytes);
     FPDF_CloseDocument(dest);
-    if (!ok || !writer.ok || !out) {
+    if (!ok) {
         if (error_out != nullptr) *error_out = "Failed while saving merged PDF.";
         return false;
     }
-    return true;
+    return write_file_atomic(out_path, bytes, error_out);
 }
 
 std::vector<std::pair<float, float>> generate_revision_cloud_points(PdfRect rect, float arc_radius) {
