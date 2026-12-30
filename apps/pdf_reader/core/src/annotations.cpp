@@ -31,6 +31,7 @@ constexpr const char* kKeyKind = "HBKind";   // markup_kind_name()
 constexpr const char* kKeyGeo = "HBGeo";     // markup rect, then annotation /Rect as we wrote it
 constexpr const char* kKeyData = "HBData";   // rgba stroke_width font_size
 constexpr const char* kKeyPoints = "HBPts";  // x y x y ...
+constexpr const char* kKeyPopup = "HBPopup"; // on a comment's pop-up: the comment's uid
 constexpr const char* kKeyIndex = "HBIdx";   // removed again by upgrade_annotations()
 
 constexpr MarkupKind kAllKinds[] = {
@@ -132,6 +133,88 @@ std::string color_ops(const MarkupItem& m) {
 
 float effective_font_size(const MarkupItem& m) {
     return m.kind == MarkupKind::TextBox ? m.font_size : std::max(10.0f, m.font_size);
+}
+
+bool is_text_kind(MarkupKind kind) { return kind == MarkupKind::TextBox || kind == MarkupKind::Callout; }
+
+// Style used by editors that rebuild the text from /DS and /RC rather than /DA.
+std::string text_style(const MarkupItem& m) {
+    char color[8];
+    std::snprintf(color, sizeof(color), "#%06X", static_cast<unsigned int>(m.color_rgba >> 8));
+    return "font-size:" + num(effective_font_size(m)) + "pt;font-family:Helvetica;text-align:left;color:" + color;
+}
+
+std::string rich_text(const MarkupItem& m) {
+    std::string out = "<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\" "
+                      "xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\" xfa:APIVersion=\"Acrobat:11.0.0\" "
+                      "xfa:spec=\"2.0.2\" style=\"" + text_style(m) + "\">";
+    std::istringstream lines(m.text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        out += "<p><span style=\"" + text_style(m) + "\">";
+        for (const char c : line) {
+            if (c == '&') out += "&amp;";
+            else if (c == '<') out += "&lt;";
+            else if (c == '>') out += "&gt;";
+            else out.push_back(c);
+        }
+        out += "</span></p>";
+    }
+    return out + "</body>";
+}
+
+// Plain text of an /RC value, one line per paragraph.
+std::string rich_text_to_plain(std::string_view rc) {
+    std::string out;
+    bool first_paragraph = true;
+    for (std::size_t i = 0; i < rc.size();) {
+        if (rc[i] == '<') {
+            const std::size_t end = rc.find('>', i);
+            if (end == std::string_view::npos) break;
+            const std::string_view tag = rc.substr(i + 1, end - i - 1);
+            const std::string_view name = tag.substr(0, tag.find_first_of(" /\t\r\n"));
+            if (name == "p") {
+                if (!first_paragraph) out.push_back('\n');
+                first_paragraph = false;
+            } else if (name == "br") {
+                out.push_back('\n');
+            }
+            i = end + 1;
+        } else if (rc[i] == '&') {
+            static constexpr std::pair<std::string_view, char> kEntities[] = {
+                {"&amp;", '&'}, {"&lt;", '<'}, {"&gt;", '>'}, {"&quot;", '"'}, {"&apos;", '\''}, {"&#39;", '\''}};
+            const auto* e = std::find_if(std::begin(kEntities), std::end(kEntities),
+                                         [&](const auto& x) { return rc.substr(i, x.first.size()) == x.first; });
+            out.push_back(e != std::end(kEntities) ? e->second : '&');
+            i += e != std::end(kEntities) ? e->first.size() : 1;
+        } else {
+            if (rc[i] != '\r' && rc[i] != '\n') out.push_back(rc[i]);
+            ++i;
+        }
+    }
+    while (!out.empty() && out.back() == '\n') out.pop_back();
+    return out;
+}
+
+// Line breaks become LF, and the non-breaking spaces some editors insert become ordinary ones.
+std::string normalize_text(const std::string& s) {
+    std::string out;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\xC2' && i + 1 < s.size() && s[i + 1] == '\xA0') {
+            out.push_back(' ');
+            ++i;
+        } else if (s[i] != '\r') {
+            out.push_back(s[i]);
+        } else if (i + 1 >= s.size() || s[i + 1] != '\n') {
+            out.push_back('\n');
+        }
+    }
+    return out;
+}
+
+std::string without_spaces(std::string s) {
+    s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return c == ' ' || c == '\n' || c == '\t'; }), s.end());
+    return s;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -372,12 +455,15 @@ std::uint32_t with_rgb(std::uint32_t rgba, unsigned int r, unsigned int g, unsig
 bool appearance_color(FPDF_ANNOTATION annot, MarkupKind kind, unsigned int& r, unsigned int& g, unsigned int& b) {
     const bool by_fill = kind == MarkupKind::Highlight || kind == MarkupKind::CountPin;
     const int count = FPDFAnnot_GetObjectCount(annot);
+    // A comment's appearance is just the other program's icon.
+    if (kind == MarkupKind::CommentNote && count > 0) return false;
     for (int i = 0; i < count; ++i) {
         FPDF_PAGEOBJECT obj = FPDFAnnot_GetObject(annot, i);
         if (obj == nullptr) continue;
         const int type = FPDFPageObj_GetType(obj);
         unsigned int a = 0;
         if (type == FPDF_PAGEOBJ_PATH) {
+            if (is_text_kind(kind)) continue; // box outline or leader
             return by_fill ? FPDFPageObj_GetFillColor(obj, &r, &g, &b, &a) != 0
                            : FPDFPageObj_GetStrokeColor(obj, &r, &g, &b, &a) != 0;
         }
@@ -472,10 +558,11 @@ bool create_markup_annotation(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupIte
     FPDFAnnot_SetFlags(annot, FPDF_ANNOT_FLAG_PRINT);
     unsigned int r = 0, g = 0, b = 0, a = 0;
     unpack_rgba(m.color_rgba, r, g, b, a);
-    const bool is_text = m.kind == MarkupKind::TextBox || m.kind == MarkupKind::Callout;
-    if (is_text) {
+    if (is_text_kind(m.kind)) {
         // For FreeText, /C is the background; the text colour lives in /DA.
         set_string(annot, "DA", "/Helv " + num(effective_font_size(m)) + " Tf " + color_ops(m) + " rg");
+        set_string(annot, "DS", text_style(m));
+        set_string(annot, "RC", rich_text(m));
     } else if (m.kind != MarkupKind::StampPaste) {
         FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_Color, r, g, b, 255);
     }
@@ -501,7 +588,40 @@ bool create_markup_annotation(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupIte
         }
     }
     FPDFPage_CloseAnnot(annot);
+
+    // Some editors (PDFgear, for one) only let people edit a comment through its pop-up window.
+    // upgrade_annotations() links the two, which it cannot do in encrypted files.
+    if (is_comment && FPDF_GetSecurityHandlerRevision(doc) < 0) {
+        if (FPDF_ANNOTATION popup = FPDFPage_CreateAnnot(page, FPDF_ANNOT_POPUP); popup != nullptr) {
+            constexpr float kWidth = 180.0f, kHeight = 120.0f;
+            FS_RECTF box{0.0f, 792.0f, 612.0f, 0.0f};
+            FPDF_GetPageBoundingBox(page, &box);
+            const float left = std::max(box.left, std::min(ar.right + 10.0f, box.right - kWidth));
+            const float top = std::min(box.top, std::max(ar.top, box.bottom + kHeight));
+            const FS_RECTF pr{left, top, left + kWidth, top - kHeight};
+            FPDFAnnot_SetRect(popup, &pr);
+            FPDFAnnot_SetFlags(popup, FPDF_ANNOT_FLAG_PRINT | FPDF_ANNOT_FLAG_NOZOOM | FPDF_ANNOT_FLAG_NOROTATE);
+            set_string(popup, kKeyPopup, m.uid);
+            set_string(popup, kKeyIndex, std::to_string(index));
+            FPDFPage_CloseAnnot(popup);
+        }
+    }
     return ok;
+}
+
+void remove_annotation_with_popup(FPDF_PAGE page, int& index) {
+    int popup_index = -1;
+    if (FPDF_ANNOTATION annot = FPDFPage_GetAnnot(page, index); annot != nullptr) {
+        if (FPDF_ANNOTATION popup = FPDFAnnot_GetLinkedAnnot(annot, "Popup"); popup != nullptr) {
+            popup_index = FPDFPage_GetAnnotIndex(page, popup);
+            FPDFPage_CloseAnnot(popup);
+        }
+        FPDFPage_CloseAnnot(annot);
+    }
+    FPDFPage_RemoveAnnot(page, index);
+    if (popup_index < 0 || popup_index == index) return;
+    FPDFPage_RemoveAnnot(page, popup_index > index ? popup_index - 1 : popup_index);
+    if (popup_index < index) --index;
 }
 
 bool upgrade_annotations(std::vector<std::uint8_t>& pdf, const std::vector<const MarkupItem*>& items) {
@@ -535,44 +655,62 @@ bool upgrade_annotations(std::vector<std::uint8_t>& pdf, const std::vector<const
         return false;
     }
 
-    std::string update = "\n";
-    std::string table = "xref\n";
-    std::size_t upgraded = 0;
+    struct Pending {
+        std::size_t number = 0, gen = 0, item = 0;
+        bool popup = false;
+        std::vector<Entry> dict;
+    };
+    std::vector<Pending> pending;
+    std::map<std::size_t, std::size_t> note_number, popup_number; // item -> object number
     for (const auto& [number, offset] : objects) {
         if (offset >= data.size()) return false;
         Reader o(data, offset);
-        std::size_t n = 0, gen = 0;
-        if (!o.integer(n) || !o.integer(gen) || !o.literal("obj")) return false;
-        std::vector<Entry> dict;
-        if (n != number || !o.dict(dict)) continue; // not a dictionary object
-        const Entry* idx = find_entry(dict, kKeyIndex);
+        std::size_t n = 0;
+        Pending pd{};
+        pd.number = number;
+        if (!o.integer(n) || !o.integer(pd.gen) || !o.literal("obj")) return false;
+        if (n != number || !o.dict(pd.dict)) continue; // not a dictionary object
+        const Entry* idx = find_entry(pd.dict, kKeyIndex);
         if (idx == nullptr || idx->value.size() < 3) continue;
-        std::size_t item = 0;
         Reader iv(idx->value, 1);
-        if (!iv.integer(item) || item >= items.size()) return false;
-        const MarkupItem& m = *items[item];
+        if (!iv.integer(pd.item) || pd.item >= items.size()) return false;
+        pd.popup = find_entry(pd.dict, kKeyPopup) != nullptr;
+        (pd.popup ? popup_number : note_number)[pd.item] = number;
+        pending.push_back(std::move(pd));
+    }
+    if (note_number.size() != items.size()) return false;
 
-        const Entry* rect = find_entry(dict, "Rect");
-        if (rect == nullptr || rect->value.size() < 2) return false;
-        const auto rv = parse_nums(std::string(rect->value.substr(1, rect->value.size() - 2)));
-        if (rv.size() != 4) return false;
-        const auto native = native_entries(m, PdfRect{rv[0], rv[1], rv[2], rv[3]}.normalized());
-
+    std::string update = "\n";
+    std::string table = "xref\n";
+    for (const auto& pd : pending) {
+        std::map<std::string, std::string> native;
+        if (pd.popup) {
+            native["Parent"] = std::to_string(note_number[pd.item]) + " 0 R";
+            native["Open"] = "false";
+        } else {
+            const Entry* rect = find_entry(pd.dict, "Rect");
+            if (rect == nullptr || rect->value.size() < 2) return false;
+            const auto rv = parse_nums(std::string(rect->value.substr(1, rect->value.size() - 2)));
+            if (rv.size() != 4) return false;
+            native = native_entries(*items[pd.item], PdfRect{rv[0], rv[1], rv[2], rv[3]}.normalized());
+            if (const auto it = popup_number.find(pd.item); it != popup_number.end()) {
+                native["Popup"] = std::to_string(it->second) + " 0 R";
+            }
+        }
         char row[32];
         std::snprintf(row, sizeof(row), "%010llu %05llu n \n",
-                      static_cast<unsigned long long>(data.size() + update.size()), static_cast<unsigned long long>(gen));
-        table += std::to_string(number) + " 1\n" + row;
-        update += std::to_string(number) + " " + std::to_string(gen) + " obj\n<<";
-        for (const auto& e : dict) {
+                      static_cast<unsigned long long>(data.size() + update.size()),
+                      static_cast<unsigned long long>(pd.gen));
+        table += std::to_string(pd.number) + " 1\n" + row;
+        update += std::to_string(pd.number) + " " + std::to_string(pd.gen) + " obj\n<<";
+        for (const auto& e : pd.dict) {
             if (e.key == kKeyIndex || native.count(e.key) != 0) continue;
             update += "/" + e.key + " ";
             update += e.value;
         }
         for (const auto& [key, value] : native) update += "/" + key + " " + value;
         update += ">>\nendobj\n";
-        ++upgraded;
     }
-    if (upgraded != items.size()) return false;
 
     const std::size_t new_xref = data.size() + update.size();
     update += table + "trailer\n<<";
@@ -619,6 +757,13 @@ bool read_markup_annotation(FPDF_DOCUMENT, FPDF_PAGE, FPDF_ANNOTATION annot, int
     auto map_x = [&](float x) { return map_axis(x, was.left, was.right, cur.left, cur.right); };
     auto map_y = [&](float y) { return map_axis(y, was.bottom, was.top, cur.bottom, cur.top); };
     m.rect = PdfRect{map_x(geo[0]), map_y(geo[1]), map_x(geo[2]), map_y(geo[3])};
+    if (m.kind == MarkupKind::TextBox) {
+        // Resizing a text box must not stretch the empty space around the text.
+        const bool resized = std::fabs(cur.width() - was.width()) > 0.05f || std::fabs(cur.height() - was.height()) > 0.05f;
+        if (resized) {
+            m.rect = PdfRect{geo[0] + cur.left - was.left, cur.bottom, cur.right, geo[3] + cur.top - was.top};
+        }
+    }
     const auto saved_pts = parse_nums(get_string(annot, kKeyPoints));
     for (std::size_t i = 0; i + 1 < saved_pts.size(); i += 2) {
         m.points.emplace_back(map_x(saved_pts[i]), map_y(saved_pts[i + 1]));
@@ -668,15 +813,13 @@ bool read_markup_annotation(FPDF_DOCUMENT, FPDF_PAGE, FPDF_ANNOTATION annot, int
     if (m.kind == MarkupKind::StampPaste && !read_stamp_bitmap(annot, m.stamp_bitmap)) return false;
 
     m.uid = get_string(annot, "NM");
-    m.text = get_string(annot, "Contents");
-    m.author = get_string(annot, "T");
-    // Other editors store line breaks as CR.
-    std::string text;
-    for (std::size_t i = 0; i < m.text.size(); ++i) {
-        if (m.text[i] != '\r') text.push_back(m.text[i]);
-        else if (i + 1 >= m.text.size() || m.text[i + 1] != '\n') text.push_back('\n');
+    m.text = normalize_text(get_string(annot, "Contents"));
+    if (is_text_kind(m.kind)) {
+        // Some editors keep line breaks only in the rich text. Use it if it says the same thing.
+        const std::string rich = normalize_text(rich_text_to_plain(get_string(annot, "RC")));
+        if (!rich.empty() && without_spaces(rich) == without_spaces(m.text)) m.text = rich;
     }
-    m.text = std::move(text);
+    m.author = get_string(annot, "T");
     out = std::move(m);
     return true;
 }

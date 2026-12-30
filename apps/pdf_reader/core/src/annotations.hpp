@@ -29,6 +29,10 @@ void build_markup_objects(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
 // must be the position of `m` in the list later passed to upgrade_annotations().
 bool create_markup_annotation(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m, std::size_t index);
 
+// Removes the annotation at `index` and its pop-up window, if any. If the pop-up came first, `index`
+// is lowered so that a loop counting down still visits every other annotation exactly once.
+void remove_annotation_with_popup(FPDF_PAGE page, int& index);
+
 // Rewrites annotations made by create_markup_annotation() as Line, Polygon, FreeText etc., which
 // PDFium's API cannot create. Appends a standard incremental update to `pdf`. Returns false and
 // leaves `pdf` alone if the file cannot be safely updated (e.g. it is encrypted).

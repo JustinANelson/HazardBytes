@@ -565,7 +565,7 @@ static void remove_saved_markups(FPDF_DOCUMENT doc, FPDF_PAGE page, int page_ind
         MarkupItem m{};
         const bool ours = read_markup_annotation(doc, page, annot, page_index, m);
         FPDFPage_CloseAnnot(annot);
-        if (ours && !keep(m)) FPDFPage_RemoveAnnot(page, i);
+        if (ours && !keep(m)) remove_annotation_with_popup(page, i);
     }
 }
 

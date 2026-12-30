@@ -50,7 +50,8 @@ std::string get_string(FPDF_ANNOTATION a, const char* key) {
 }
 
 void set_string(FPDF_ANNOTATION a, const char* key, const std::string& value) {
-    std::vector<FPDF_WCHAR> w(value.begin(), value.end());
+    std::vector<FPDF_WCHAR> w; // Latin-1
+    for (const char c : value) w.push_back(static_cast<unsigned char>(c));
     w.push_back(0);
     FPDFAnnot_SetStringValue(a, key, w.data());
 }
@@ -84,6 +85,22 @@ int differing_pixels(const hb::pdf::PageBitmap& a, const hb::pdf::PageBitmap& b)
             }
         }
     }
+    return n;
+}
+
+// Annotations of one type on page 1, or -1.
+int count_type(const std::filesystem::path& path, FPDF_ANNOTATION_SUBTYPE type) {
+    FPDF_DOCUMENT d = FPDF_LoadDocument(path.string().c_str(), nullptr);
+    if (d == nullptr) return -1;
+    FPDF_PAGE p = FPDF_LoadPage(d, 0);
+    int n = 0;
+    for (int i = 0; i < FPDFPage_GetAnnotCount(p); ++i) {
+        FPDF_ANNOTATION a = FPDFPage_GetAnnot(p, i);
+        n += FPDFAnnot_GetSubtype(a) == type ? 1 : 0;
+        FPDFPage_CloseAnnot(a);
+    }
+    FPDF_ClosePage(p);
+    FPDF_CloseDocument(d);
     return n;
 }
 
@@ -139,9 +156,20 @@ int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesy
         FPDF_DOCUMENT d = FPDF_LoadDocument(marked.string().c_str(), nullptr);
         CHECK(d != nullptr);
         FPDF_PAGE p = FPDF_LoadPage(d, 0);
-        CHECK(FPDFPage_GetAnnotCount(p) == 12);
-        for (int i = 0; i < 12; ++i) {
+        CHECK(FPDFPage_GetAnnotCount(p) == 13); // the comment also has a pop-up window
+        for (int i = 0; i < 13; ++i) {
             FPDF_ANNOTATION a = FPDFPage_GetAnnot(p, i);
+            if (FPDFAnnot_GetSubtype(a) == FPDF_ANNOT_POPUP) {
+                FPDF_ANNOTATION parent = FPDFAnnot_GetLinkedAnnot(a, "Parent");
+                CHECK(parent != nullptr && FPDFAnnot_GetSubtype(parent) == FPDF_ANNOT_TEXT);
+                FPDF_ANNOTATION back = FPDFAnnot_GetLinkedAnnot(parent, "Popup");
+                CHECK(back != nullptr && FPDFPage_GetAnnotIndex(p, back) == i);
+                CHECK(!FPDFAnnot_HasKey(a, "HBIdx"));
+                FPDFPage_CloseAnnot(back);
+                FPDFPage_CloseAnnot(parent);
+                FPDFPage_CloseAnnot(a);
+                continue;
+            }
             const auto it = expected.find(get_string(a, "Subj"));
             CHECK(it != expected.end());
             CHECK(FPDFAnnot_GetSubtype(a) == it->second);
@@ -211,6 +239,8 @@ int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesy
     PdfDocument none;
     CHECK(none.open(tmp / "none.pdf", &err));
     CHECK(none.saved_markups().empty());
+    CHECK(count_type(tmp / "none.pdf", FPDF_ANNOT_POPUP) == 0); // pop-ups go with their comments
+    CHECK(count_type(tmp / "second.pdf", FPDF_ANNOT_POPUP) == 1);
     CHECK(differing_pixels(clean, none.render_page(0, 1.0f)) == 0);
     CHECK(re2.save_copy(tmp / "second.pdf", re2.saved_markups(), &err)); // over the open file
 
@@ -254,9 +284,9 @@ int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesy
         FPDF_DOCUMENT d = FPDF_LoadDocument((tmp / "external2.pdf").string().c_str(), nullptr);
         CHECK(d != nullptr);
         FPDF_PAGE p = FPDF_LoadPage(d, 0);
-        CHECK(FPDFPage_GetAnnotCount(p) == 13);
+        CHECK(FPDFPage_GetAnnotCount(p) == 14);
         int theirs = 0, kept = 0;
-        for (int i = 0; i < 13; ++i) {
+        for (int i = 0; i < 14; ++i) {
             FPDF_ANNOTATION a = FPDFPage_GetAnnot(p, i);
             theirs += get_string(a, "Contents") == "Not ours" ? 1 : 0;
             kept += get_string(a, "OtherAppData") == "kept" ? 1 : 0; // unchanged markups keep foreign data
@@ -267,11 +297,48 @@ int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesy
         CHECK(theirs == 1 && kept == 1);
     }
 
+    // PDFgear rewrites text this way: line breaks only in /RC, non-breaking spaces, a new box size,
+    // and its own drawing for the comment icon.
+    CHECK(edit_externally(marked, tmp / "gear.pdf", [](FPDF_PAGE p) {
+        for (int i = 0; i < FPDFPage_GetAnnotCount(p); ++i) {
+            FPDF_ANNOTATION a = FPDFPage_GetAnnot(p, i);
+            const std::string subj = get_string(a, "Subj");
+            if (subj == "Text") {
+                set_string(a, "Contents", "Line\xA0oneA < B");
+                set_string(a, "RC", "<?xml version=\"1.0\"?><body><p><span>Line<span>\xA0</span>one</span></p>"
+                                    "<p><span>A &lt; B</span></p><p /></body>");
+                const FS_RECTF r{328.2f, 439.5f, 457.8f, 342.1f};
+                FPDFAnnot_SetRect(a, &r);
+            } else if (subj == "Callout") {
+                set_string(a, "Contents", "Edited without touching RC");
+            } else if (subj == "Comment") {
+                const std::string ap = "0 0 0 rg 0 0 10 10 re f";
+                std::vector<FPDF_WCHAR> w(ap.begin(), ap.end());
+                w.push_back(0);
+                FPDFAnnot_SetAP(a, FPDF_ANNOT_APPEARANCEMODE_NORMAL, w.data());
+            }
+            FPDFPage_CloseAnnot(a);
+        }
+    }));
+    PdfDocument gear;
+    CHECK(gear.open(tmp / "gear.pdf", &err));
+    CHECK(gear.saved_markups().size() == 12);
+    for (const auto& m : gear.saved_markups()) {
+        if (m.kind == MarkupKind::TextBox) {
+            CHECK(m.text == "Line one\nA < B");
+            CHECK(close_to(m.rect.left, 330.2f, 0.1f) && close_to(m.rect.right, 457.8f, 0.1f));
+        }
+        if (m.kind == MarkupKind::Callout) CHECK(m.text == "Edited without touching RC");
+        if (m.kind == MarkupKind::CommentNote) CHECK(m.color_rgba == 0x2563EBFFu);
+    }
+
     // Extracting and merging pages must not lose markups.
     CHECK(re.extract_pages("1", tmp / "ex.pdf", &err));
     PdfDocument ex;
     CHECK(ex.open(tmp / "ex.pdf", &err));
     CHECK(ex.saved_markups().size() == 12);
+    CHECK(ex.save_copy(tmp / "ex_none.pdf", {}, &err));
+    CHECK(count_type(tmp / "ex_none.pdf", FPDF_ANNOT_POPUP) == 0);
     CHECK(re.merge_with_pdf(marked, tmp / "mg.pdf", &err));
     PdfDocument mg;
     CHECK(mg.open(tmp / "mg.pdf", &err));
