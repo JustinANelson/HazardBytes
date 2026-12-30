@@ -1,4 +1,6 @@
 #include "hb/pdf/document.hpp"
+#include "hb/pdf/links.hpp"
+#include "hb/pdf/view.hpp"
 
 #include "fpdf_edit.h"
 #include "fpdf_save.h"
@@ -10,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define CHECK(cond)                                                                      \
@@ -319,6 +322,7 @@ int main(int argc, char** argv) {
         pin.kind = hb::pdf::MarkupKind::CountPin;
         pin.rect = hb::pdf::PdfRect{100, 100, 120, 120};
         pin.text = "1";
+        pin.group = "VAV, L3";
         markups.push_back(pin);
 
         const auto csv_out = tmp / "markups.csv";
@@ -333,6 +337,7 @@ int main(int argc, char** argv) {
             CHECK(body.find("Sheet") != std::string::npos);
             CHECK(body.find("A1.01 Foundation") != std::string::npos);
             CHECK(body.find("SUMMARY,CountPins,1") != std::string::npos);
+            CHECK(body.find("SUMMARY,\"Count: VAV, L3\",1") != std::string::npos);
         }
         CHECK(!doc.has_changed_on_disk());
 
@@ -351,6 +356,201 @@ int main(int argc, char** argv) {
         const auto [dx, dy] = hb::pdf::snap_point_ortho(0.0f, 0.0f, 50.0f, 48.0f);
         CHECK(std::fabs(dx - dy) < 0.01f);
         CHECK(std::string(hb::pdf::markup_kind_name(hb::pdf::MarkupKind::Callout)) == "Callout");
+    }
+
+    // Searching text that was read earlier
+    {
+        const auto page_text = doc.read_page_text(0);
+        CHECK(page_text.text.size() > 10 && page_text.text.size() == page_text.boxes.size());
+        CHECK(hb::pdf::find_in_page_text(page_text, 0, "foundation", false, 9).size() ==
+              hb::pdf::find_in_page_text(page_text, 0, "FOUNDATION", false, 9).size());
+        CHECK(doc.read_page_text(99).text.empty());
+
+        hb::pdf::PageText t;
+        auto add = [&](std::u16string_view s, int x, int y) { // 10 x 10 pt characters
+            for (const char16_t c : s) {
+                t.text.push_back(c);
+                if (c == u' ') t.boxes.push_back({});
+                else t.boxes.push_back({static_cast<std::int16_t>(x * 4), static_cast<std::int16_t>(y * 4),
+                                        static_cast<std::int16_t>(x * 4 + 40), static_cast<std::int16_t>(y * 4 + 40)});
+                x += 10;
+            }
+        };
+        add(u"HVAC PIPING ", 100, 500);
+        add(u"PLAN 2\" CHWS", 100, 480);
+        const auto two_lines = hb::pdf::find_in_page_text(t, 4, "piping  plan", false, 9);
+        CHECK(two_lines.size() == 1 && two_lines[0].page_index == 4 && two_lines[0].boxes.size() == 2);
+        CHECK(std::fabs(two_lines[0].boxes[0].left - 150) < 0.1f && std::fabs(two_lines[0].boxes[0].right - 210) < 0.1f);
+        CHECK(std::fabs(two_lines[0].boxes[1].left - 100) < 0.1f && std::fabs(two_lines[0].boxes[1].top - 490) < 0.1f);
+        CHECK(hb::pdf::find_in_page_text(t, 0, "2\xE2\x80\x9D chws", false, 9).size() == 1); // curly quote
+        CHECK(hb::pdf::find_in_page_text(t, 0, "piping", true, 9).empty());
+        CHECK(hb::pdf::find_in_page_text(t, 0, "P", true, 2).size() == 2);
+        CHECK(hb::pdf::find_in_page_text(t, 0, "  ", false, 9).empty());
+    }
+
+    // Sheet references
+    {
+        using namespace hb::pdf;
+        CHECK(sheet_number_in("M3.02 - HVAC PIPING PLAN - LEVEL 1") == "M3.02");
+        CHECK(sheet_number_in("A-101: FLOOR PLAN") == "A-101");
+        CHECK(sheet_number_in("FP1.01A FIRE PROTECTION") == "FP1.01A");
+        CHECK(sheet_number_in("LEVEL 2 PLAN").empty() && sheet_number_in("12").empty() && sheet_number_in("A1").empty());
+
+        PageText t;
+        auto add = [&](std::u16string_view s, int x, int y, int size) {
+            for (const char16_t ch : s) {
+                t.text.push_back(ch);
+                if (ch == u' ') t.boxes.push_back({});
+                else t.boxes.push_back({static_cast<std::int16_t>(x * 4), static_cast<std::int16_t>(y * 4),
+                                        static_cast<std::int16_t>((x + size / 2) * 4), static_cast<std::int16_t>((y + size) * 4)});
+                x += size / 2;
+            }
+            t.text.push_back(u' ');
+            t.boxes.push_back({});
+        };
+        SheetIndex sheets;
+        sheets.add("M3.02", 0);
+        sheets.add("M5.01", 1);
+        sheets.add("M5.02", 2);
+        sheets.add("M-701", 3);
+        sheets.add("M5.01", 9);
+        CHECK(sheets.find("m5.01") == 1 && sheets.find("M701") == 3 && sheets.find("M9.99") == -1);
+
+        add(u"SEE 3/M5.01, M701.", 100, 500, 10);    // detail written in line; dash left out
+        add(u"M3.02", 100, 450, 10);                 // this sheet itself
+        add(u"M5.01-M5.02", 100, 400, 10);           // two sheets
+        add(u"CM5.01 M5.011 AM5.01B", 100, 350, 10); // other things that contain a sheet number
+        add(u"12", 307, 315, 10);                    // bubble
+        add(u"M5.02", 300, 300, 10);
+        const auto links = find_sheet_links(t, 0, sheets);
+        CHECK(links.size() == 5);
+        CHECK(links[0].target_page == 1 && links[0].detail == "3" && std::fabs(links[0].box.left - 120) < 0.1f);
+        CHECK(links[1].target_page == 3 && links[1].detail.empty());
+        CHECK(links[2].target_page == 1 && links[3].target_page == 2 && links[3].box.left > links[2].box.right);
+        CHECK(links[4].target_page == 2 && links[4].detail == "12" && links[4].box.top > 324.0f);
+
+        t = {};
+        add(u"3", 100, 100, 20);
+        add(u"PUMP DETAIL", 130, 110, 12);
+        add(u"SCALE: N.T.S.", 130, 98, 8);
+        add(u"3", 500, 600, 20); // a note, not a title
+        add(u"4", 900, 100, 20);
+        add(u"NTS", 930, 98, 8);
+        add(u"4", 1200, 100, 20);
+        add(u"NTS", 1230, 98, 8);
+        PdfRect where;
+        CHECK(find_detail_title(t, "3", where) && std::fabs(where.left - 100) < 0.1f);
+        CHECK(!find_detail_title(t, "4", where)); // two places fit
+        CHECK(!find_detail_title(t, "7", where));
+
+        t = {};
+        add(u"M5.01", 1000, 40, 12);
+        add(u"M3.02", 3300, 60, 40);
+        add(u"M5.02", 3200, 200, 10);
+        CHECK(title_block_number(t, 3456, 2592) == "M3.02");
+        add(u"M9.01", 3300, 120, 40);
+        CHECK(title_block_number(t, 3456, 2592).empty()); // no clear winner
+
+        // Links stored in a file, and page labels
+        const auto linked = tmp / "linked.pdf";
+        {
+            std::ofstream f(linked, std::ios::binary);
+            f << "%PDF-1.4\n"
+                 "1 0 obj <</Type/Catalog/Pages 2 0 R/PageLabels<</Nums[0<</P(M1.01)>>1<</P(M2.01)>>]>>>> endobj\n"
+                 "2 0 obj <</Type/Pages/Count 2/Kids[3 0 R 4 0 R]>> endobj\n"
+                 "3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 600 400]/Annots["
+                 "<</Type/Annot/Subtype/Link/Rect[10 20 60 40]/Dest[4 0 R/XYZ 100 300 0]>>"
+                 "<</Type/Annot/Subtype/Link/Rect[70 20 90 40]/A<</S/GoTo/D[4 0 R/Fit]>>>>"
+                 "<</Type/Annot/Subtype/Link/Rect[100 20 120 40]/A<</S/URI/URI(https://example.com)>>>>]>> endobj\n"
+                 "4 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 600 400]>> endobj\n"
+                 "trailer <</Size 5/Root 1 0 R>>\n%%EOF\n";
+        }
+        PdfDocument with_links;
+        CHECK(with_links.open(linked));
+        const auto stored = with_links.read_links(0);
+        CHECK(stored.size() == 2 && stored[0].target_page == 1 && stored[1].target_page == 1);
+        CHECK(stored[0].has_spot && std::fabs(stored[0].spot_x - 100) < 0.1f && std::fabs(stored[0].spot_y - 300) < 0.1f);
+        CHECK(!stored[1].has_spot && std::fabs(stored[1].box.left - 70) < 0.1f);
+        CHECK(with_links.read_links(1).empty() && with_links.read_links(9).empty());
+        CHECK(with_links.page_label(1) == "M2.01" && with_links.page_label(7).empty());
+    }
+
+    // Zoom and fit
+    {
+        using namespace hb::pdf;
+        const auto fp = fit_page(2592, 1728, 1000, 600); // 36x24 in sheet
+        CHECK(std::fabs(1728 * fp.zoom - (600 - 2 * kFitMargin)) < 0.1f && 2592 * fp.zoom < 1000);
+        CHECK(std::fabs(fp.pan_x * 2 + 2592 * fp.zoom - 1000) < 0.1f); // centred
+        const auto fw = fit_width(2592, 1728, 1000, 600);
+        CHECK(std::fabs(2592 * fw.zoom - (1000 - 2 * kFitMargin)) < 0.1f && fw.pan_y >= kFitMargin);
+        const auto za = zoom_about(fp, fp.zoom * 3, 700, 200);
+        CHECK(std::fabs((700 - za.pan_x) / za.zoom - (700 - fp.pan_x) / fp.zoom) < 0.1f); // same point under cursor
+        CHECK(std::fabs((200 - za.pan_y) / za.zoom - (200 - fp.pan_y) / fp.zoom) < 0.1f);
+        const auto ar = zoom_to_area(fp, 400, 350, 300, 300, 1000, 600); // dragged up and left
+        CHECK(std::fabs(ar.zoom - fp.zoom * 10) < 0.01f);
+        CHECK(std::fabs((500 - ar.pan_x) / ar.zoom - (350 - fp.pan_x) / fp.zoom) < 0.1f); // its middle is centred
+        CHECK(std::fabs((300 - ar.pan_y) / ar.zoom - (325 - fp.pan_y) / fp.zoom) < 0.1f);
+        CHECK(zoom_about(fp, 1e6f, 0, 0).zoom == kMaxZoom && zoom_about(fp, 0.0f, 0, 0).zoom == kMinZoom);
+        const auto lost = keep_visible(ViewState{1.0f, -99999, 99999}, 612, 792, 1000, 600);
+        CHECK(lost.pan_x + 612 > 0 && lost.pan_y < 600);
+
+        // Leaving the corner of a big sheet for a small page must not lose the page.
+        const auto on = settle_on_page(ViewState{1.0f, -1500, -1100}, 612, 792, 1000, 600);
+        CHECK(std::fabs(on.pan_x - 194) < 0.1f && std::fabs(on.pan_y - (600 - 792 - kFitMargin)) < 0.1f);
+
+        // Scrolling reaches the edge first, then asks for the next page.
+        ViewState sv = fit_page(612, 792, 1000, 600);
+        CHECK(scroll_page(sv, 90, 792, 600) == 1 && scroll_page(sv, -90, 792, 600) == -1); // whole page showing
+        sv = fit_width(612, 792, 1000, 600);
+        CHECK(scroll_page(sv, -90, 792, 600) == -1); // already at the top
+        int notches = 0;
+        while (scroll_page(sv, 90, 792, 600) == 0 && notches < 100) ++notches;
+        CHECK(notches > 5 && notches < 20);
+        CHECK(std::fabs(sv.pan_y + 792 * sv.zoom - (600 - kFitMargin)) < 0.1f); // bottom edge showing
+        CHECK(std::fabs(landing_pan_y(sv.zoom, -1, 792, 600) - sv.pan_y) < 0.1f);
+        CHECK(landing_pan_y(sv.zoom, 1, 792, 600) == kFitMargin);
+        CHECK(scroll_page(sv, -90, 792, 600) == 0);
+
+        // Part of a page lands exactly where the whole page has it, at every rotation. PDFium smooths a few
+        // edge pixels differently, so the match must be close, and far better than one pixel off.
+        for (int rot = 0; rot < 4; ++rot) {
+            constexpr int kX = 100, kY = 150, kSize = 1000;
+            const auto whole = doc.render_page(0, 2.0f, rot);
+            const auto part = doc.render_region(0, 2.0f, rot, kX, kY, kSize, kSize);
+            CHECK(part.width == kSize && part.height == kSize);
+            CHECK(whole.width > kX + kSize && whole.height > kY + kSize);
+            auto difference = [&](int dx, int dy) {
+                double sum = 0.0;
+                for (int y = 0; y < kSize; ++y) {
+                    for (int x = 0; x < kSize * 4; ++x) {
+                        const int a = part.bgra[static_cast<std::size_t>(y) * kSize * 4 + x];
+                        const int b = whole.bgra[static_cast<std::size_t>(y + kY + dy) * whole.width * 4 + (kX + dx) * 4 + x];
+                        sum += std::abs(a - b);
+                    }
+                }
+                return sum / (4.0 * kSize * kSize);
+            };
+            const double here = difference(0, 0);
+            CHECK(here < 0.05);
+            for (const auto& [dx, dy] : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) {
+                CHECK(difference(dx, dy) > 0.1 && difference(dx, dy) > here * 20.0);
+            }
+        }
+        CHECK(doc.render_region(0, 0.0f, 0, 0, 0, 10, 10).empty());
+        CHECK(doc.render_region(99, 1.0f, 0, 0, 0, 10, 10).empty());
+
+        // The app draws the next page in the background while the current one is in use.
+        const auto expected = doc.render_page(1, 1.0f);
+        bool same = true;
+        std::thread worker([&] {
+            for (int i = 0; i < 40; ++i) same = same && doc.render_page(1, 1.0f).bgra == expected.bgra;
+        });
+        for (int i = 0; i < 40; ++i) {
+            (void)doc.render_region(0, 3.0f, 0, i, i, 200, 200);
+            (void)doc.search_text("FOOTING");
+        }
+        worker.join();
+        CHECK(same);
     }
 
     if (const int rc = run_annotation_tests(src_pdf, tmp); rc != 0) return rc;

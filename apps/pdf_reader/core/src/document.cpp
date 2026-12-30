@@ -19,9 +19,13 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <array>
+#include <iterator>
+#include <cwctype>
 #include <random>
 #include <set>
 #include <sstream>
+#include <tuple>
 
 namespace hb::pdf {
 
@@ -67,18 +71,18 @@ const char* markup_kind_name(MarkupKind kind) {
 
 namespace detail {
 
-static std::mutex g_pdfium_mutex;
+static std::recursive_mutex g_pdfium_mutex; // PDFium is not thread-safe
 static int g_pdfium_refs = 0;
 
 static void acquire_pdfium() {
-    std::lock_guard<std::mutex> lock(g_pdfium_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_pdfium_mutex);
     if (g_pdfium_refs++ == 0) {
         FPDF_InitLibrary();
     }
 }
 
 static void release_pdfium() {
-    std::lock_guard<std::mutex> lock(g_pdfium_mutex);
+    std::lock_guard<std::recursive_mutex> lock(g_pdfium_mutex);
     if (g_pdfium_refs > 0 && --g_pdfium_refs == 0) {
         FPDF_DestroyLibrary();
     }
@@ -363,6 +367,8 @@ void build_markup_objects(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m
                 for (std::size_t i = 1; i < m.points.size(); ++i) {
                     FPDFPath_LineTo(path, m.points[i].first, m.points[i].second);
                 }
+                FPDFPageObj_SetLineJoin(path, FPDF_LINEJOIN_ROUND);
+                FPDFPageObj_SetLineCap(path, FPDF_LINECAP_ROUND);
                 FPDFPath_SetDrawMode(path, FPDF_FILLMODE_NONE, 1);
                 FPDFPageObj_SetStrokeColor(path, r, g, b, a);
                 FPDFPageObj_SetStrokeWidth(path, m.stroke_width);
@@ -594,6 +600,7 @@ PdfDocument::~PdfDocument() {
 }
 
 bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out, bool import_markups) {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     close();
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) {
@@ -626,6 +633,8 @@ bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out
     }
 
     doc_ = d;
+    page_count_ = FPDF_GetPageCount(d);
+    page_sizes_.assign(static_cast<std::size_t>(std::max(0, page_count_)), {0.0f, 0.0f});
     path_ = path;
     std::error_code mt_ec;
     loaded_mtime_ = std::filesystem::last_write_time(path, mt_ec);
@@ -649,12 +658,15 @@ bool PdfDocument::open(const std::filesystem::path& path, std::string* error_out
 }
 
 void PdfDocument::close() {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     if (doc_ != nullptr) {
         FPDF_CloseDocument(static_cast<FPDF_DOCUMENT>(doc_));
         doc_ = nullptr;
     }
     file_bytes_.clear();
     saved_markups_.clear();
+    page_count_ = 0;
+    page_sizes_.clear();
     path_.clear();
     has_loaded_mtime_ = false;
 }
@@ -667,26 +679,61 @@ bool PdfDocument::has_changed_on_disk() const {
 }
 
 int PdfDocument::page_count() const {
-    if (doc_ == nullptr) {
-        return 0;
-    }
-    return FPDF_GetPageCount(static_cast<FPDF_DOCUMENT>(doc_));
+    return page_count_;
 }
 
 bool PdfDocument::page_size_pts(int page_index, float& width, float& height) const {
-    if (doc_ == nullptr || page_index < 0 || page_index >= page_count()) {
+    if (page_index < 0 || page_index >= page_count_) {
         return false;
     }
-    FS_SIZEF sz{};
-    if (!FPDF_GetPageSizeByIndexF(static_cast<FPDF_DOCUMENT>(doc_), page_index, &sz)) {
-        return false;
+    auto& known = page_sizes_[static_cast<std::size_t>(page_index)];
+    if (known.first <= 0.0f) {
+        std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
+        FS_SIZEF sz{};
+        if (!FPDF_GetPageSizeByIndexF(static_cast<FPDF_DOCUMENT>(doc_), page_index, &sz)) {
+            return false;
+        }
+        known = {sz.width, sz.height};
     }
-    width = sz.width;
-    height = sz.height;
+    width = known.first;
+    height = known.second;
     return true;
 }
 
+PageBitmap PdfDocument::render_region(int page_index, float scale, int rotation_steps,
+                                      int x, int y, int width, int height) const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
+    PageBitmap out{};
+    if (doc_ == nullptr || page_index < 0 || page_index >= page_count() || scale <= 0.0f ||
+        width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+        return out;
+    }
+    FPDF_PAGE page = FPDF_LoadPage(static_cast<FPDF_DOCUMENT>(doc_), page_index);
+    if (page == nullptr) {
+        return out;
+    }
+    const int rot = ((rotation_steps % 4) + 4) % 4;
+    float pw = FPDF_GetPageWidthF(page) * scale;
+    float ph = FPDF_GetPageHeightF(page) * scale;
+    if (rot == 1 || rot == 3) std::swap(pw, ph);
+    out.width = width;
+    out.height = height;
+    out.bgra.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u, 255);
+    FPDF_BITMAP bmp = FPDFBitmap_CreateEx(width, height, FPDFBitmap_BGRA, out.bgra.data(), width * 4);
+    if (bmp != nullptr) {
+        FPDFBitmap_FillRect(bmp, 0, 0, width, height, 0xFFFFFFFFu);
+        FPDF_RenderPageBitmap(bmp, page, -x, -y, std::max(1, static_cast<int>(std::ceil(pw))),
+                              std::max(1, static_cast<int>(std::ceil(ph))), rot, FPDF_ANNOT);
+        FPDFBitmap_Destroy(bmp);
+    } else {
+        out = {};
+    }
+    FPDF_ClosePage(page);
+    return out;
+}
+
 PageBitmap PdfDocument::render_page(int page_index, float scale, int rotation_steps) const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     PageBitmap out{};
     if (doc_ == nullptr || page_index < 0 || page_index >= page_count()) {
         return out;
@@ -704,7 +751,7 @@ PageBitmap PdfDocument::render_page(int page_index, float scale, int rotation_st
     }
 
     float eff_scale = std::max(0.1f, scale);
-    const float max_dim = 4096.0f;
+    const float max_dim = kMaxPagePixels;
     if (pw * eff_scale > max_dim) eff_scale = max_dim / pw;
     if (ph * eff_scale > max_dim) eff_scale = max_dim / ph;
 
@@ -729,6 +776,7 @@ PageBitmap PdfDocument::render_page(int page_index, float scale, int rotation_st
 }
 
 PageBitmap PdfDocument::copy_region(int page_index, PdfRect pdf_rect, float dpi_scale) const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     PageBitmap out{};
     if (doc_ == nullptr || page_index < 0 || page_index >= page_count()) {
         return out;
@@ -779,6 +827,7 @@ PageBitmap PdfDocument::copy_region(int page_index, PdfRect pdf_rect, float dpi_
 }
 
 std::vector<BookmarkItem> PdfDocument::read_outline() const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     std::vector<BookmarkItem> out;
     if (doc_ == nullptr) {
         return out;
@@ -787,68 +836,181 @@ std::vector<BookmarkItem> PdfDocument::read_outline() const {
     return out;
 }
 
+std::vector<SheetLink> PdfDocument::read_links(int page_index) const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
+    std::vector<SheetLink> out;
+    if (doc_ == nullptr || page_index < 0 || page_index >= page_count()) return out;
+    const auto doc = static_cast<FPDF_DOCUMENT>(doc_);
+    FPDF_PAGE page = FPDF_LoadPage(doc, page_index);
+    if (page == nullptr) return out;
+    const PageSpace space = PageSpace::of(page);
+    int pos = 0;
+    FPDF_LINK link = nullptr;
+    while (FPDFLink_Enumerate(page, &pos, &link)) {
+        FPDF_DEST dest = FPDFLink_GetDest(doc, link);
+        if (dest == nullptr) {
+            FPDF_ACTION action = FPDFLink_GetAction(link);
+            if (action != nullptr && FPDFAction_GetType(action) == PDFACTION_GOTO) dest = FPDFAction_GetDest(doc, action);
+        }
+        FS_RECTF r{};
+        if (dest == nullptr || !FPDFLink_GetAnnotRect(link, &r)) continue;
+        SheetLink found;
+        found.target_page = FPDFDest_GetDestPageIndex(doc, dest);
+        if (found.target_page < 0 || found.target_page >= page_count()) continue;
+        found.box = space.to_display(PdfRect{r.left, r.bottom, r.right, r.top}).normalized();
+        FPDF_BOOL has_x = 0, has_y = 0, has_zoom = 0;
+        float x = 0.0f, y = 0.0f, zoom = 0.0f;
+        if (FPDFDest_GetLocationInPage(dest, &has_x, &has_y, &has_zoom, &x, &y, &zoom) && has_x && has_y) {
+            if (FPDF_PAGE target = FPDF_LoadPage(doc, found.target_page)) {
+                std::tie(found.spot_x, found.spot_y) = PageSpace::of(target).to_display(x, y);
+                found.has_spot = true;
+                FPDF_ClosePage(target);
+            }
+        }
+        out.push_back(std::move(found));
+    }
+    FPDF_ClosePage(page);
+    return out;
+}
+
+std::string PdfDocument::page_label(int page_index) const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
+    if (doc_ == nullptr || page_index < 0 || page_index >= page_count()) return {};
+    const auto doc = static_cast<FPDF_DOCUMENT>(doc_);
+    const unsigned long bytes = FPDF_GetPageLabel(doc, page_index, nullptr, 0);
+    if (bytes <= 2) return {};
+    std::vector<unsigned short> buf(bytes / 2 + 1, 0);
+    FPDF_GetPageLabel(doc, page_index, buf.data(), bytes);
+    return utf16_to_utf8(buf.data(), buf.size());
+}
+
+// One plain form for characters that drawings and keyboards write differently.
+static char16_t plain_char(char16_t c) {
+    switch (c) {
+        case 0x2018: case 0x2019: case 0x2032: return u'\'';
+        case 0x201C: case 0x201D: case 0x2033: return u'"';
+        case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2014: case 0x2212: return u'-';
+        default: return c;
+    }
+}
+
+static bool is_blank(char16_t c) {
+    return c == u' ' || (c >= 9 && c <= 13) || c == 0xA0 || (c >= 0x2000 && c <= 0x200B) || c == 0x3000;
+}
+
+PageText PdfDocument::read_page_text(int page_index) const {
+    PageText out;
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
+    if (doc_ == nullptr || page_index < 0 || page_index >= page_count()) return out;
+    FPDF_PAGE page = FPDF_LoadPage(static_cast<FPDF_DOCUMENT>(doc_), page_index);
+    if (page == nullptr) return out;
+    FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
+    {
+        const PageSpace space = PageSpace::of(page);
+        const int count = tp != nullptr ? FPDFText_CountChars(tp) : 0;
+        out.text.reserve(static_cast<std::size_t>(std::max(0, count)));
+        out.boxes.reserve(static_cast<std::size_t>(std::max(0, count)));
+        auto quarter = [](float v) { return static_cast<std::int16_t>(std::clamp(std::round(v * 4.0f), -32000.0f, 32000.0f)); };
+        for (int i = 0; i < count; ++i) {
+            const unsigned int u = FPDFText_GetUnicode(tp, i);
+            if (u > 0xFFFF || u == 0xFFFE || u == 0xFFFF) continue;
+            const char16_t ch = plain_char(static_cast<char16_t>(u));
+            if (is_blank(ch)) {
+                if (!out.text.empty() && out.text.back() != u' ') {
+                    out.text.push_back(u' ');
+                    out.boxes.push_back({});
+                }
+                continue;
+            }
+            if (ch < 32) continue;
+            std::array<std::int16_t, 4> box{};
+            FS_RECTF r{};
+            if (FPDFText_GetLooseCharBox(tp, i, &r)) {
+                const PdfRect d = space.to_display(PdfRect{r.left, r.bottom, r.right, r.top}).normalized();
+                box = {quarter(d.left), quarter(d.bottom), quarter(d.right), quarter(d.top)};
+            }
+            out.text.push_back(ch);
+            out.boxes.push_back(box);
+        }
+        if (tp != nullptr) FPDFText_ClosePage(tp);
+        FPDF_ClosePage(page);
+    }
+    return out;
+}
+
+std::vector<SearchMatch> find_in_page_text(const PageText& page, int page_index, std::string_view query_utf8,
+                                           bool match_case, int max_matches) {
+    std::vector<SearchMatch> matches;
+    auto fold = [&](char16_t ch) {
+        return match_case ? ch : static_cast<char16_t>(std::towlower(static_cast<std::wint_t>(ch)));
+    };
+    std::u16string query;
+    for (const auto unit : utf8_to_utf16(query_utf8)) {
+        const char16_t ch = plain_char(static_cast<char16_t>(unit));
+        if (ch == 0) break;
+        if (!is_blank(ch)) query.push_back(fold(ch));
+        else if (!query.empty() && query.back() != u' ') query.push_back(u' ');
+    }
+    while (!query.empty() && query.back() == u' ') query.pop_back();
+    if (query.empty()) return matches;
+
+    const auto same = [&](char16_t in_page, char16_t in_query) { return fold(in_page) == in_query; };
+    auto from = page.text.begin();
+    while (static_cast<int>(matches.size()) < max_matches) {
+        const auto hit = std::search(from, page.text.end(), query.begin(), query.end(), same);
+        if (hit == page.text.end()) break;
+        const auto at = static_cast<std::size_t>(hit - page.text.begin());
+        SearchMatch m{};
+        m.page_index = page_index;
+        m.char_index = static_cast<int>(at);
+        m.char_count = static_cast<int>(query.size());
+        const std::size_t snip = at > 24 ? at - 24 : 0;
+        std::vector<unsigned short> around;
+        for (std::size_t k = snip; k < std::min(page.text.size(), at + query.size() + 32); ++k) around.push_back(page.text[k]);
+        around.push_back(0);
+        m.snippet = utf16_to_utf8(around.data(), around.size());
+
+        // Neighbouring characters share a box; a match that continues on another line gets a second one.
+        for (std::size_t k = at; k < at + query.size(); ++k) {
+            const auto& b = page.boxes[k];
+            if (b[2] <= b[0] || b[3] <= b[1]) continue;
+            const PdfRect r{b[0] * 0.25f, b[1] * 0.25f, b[2] * 0.25f, b[3] * 0.25f};
+            if (!m.boxes.empty()) {
+                auto& last = m.boxes.back();
+                const float reach = std::max(r.width(), r.height()) * 1.5f;
+                const float gap_x = std::max(r.left - last.right, last.left - r.right);
+                const float gap_y = std::max(r.bottom - last.top, last.bottom - r.top);
+                const bool same_row = gap_y < -0.5f * std::min(r.height(), last.height()) && gap_x < reach;
+                const bool same_column = gap_x < -0.5f * std::min(r.width(), last.width()) && gap_y < reach;
+                if (same_row || same_column) {
+                    last = PdfRect{std::min(last.left, r.left), std::min(last.bottom, r.bottom),
+                                   std::max(last.right, r.right), std::max(last.top, r.top)};
+                    continue;
+                }
+            }
+            m.boxes.push_back(r);
+        }
+        matches.push_back(std::move(m));
+        from = hit + static_cast<std::ptrdiff_t>(query.size());
+    }
+    return matches;
+}
+
 std::vector<SearchMatch> PdfDocument::search_text(std::string_view query_utf8,
                                                   bool match_case,
                                                   int max_matches) const {
     std::vector<SearchMatch> matches;
-    if (doc_ == nullptr || query_utf8.empty() || max_matches <= 0) {
-        return matches;
+    if (query_utf8.empty()) return matches;
+    for (int pi = 0; pi < page_count() && static_cast<int>(matches.size()) < max_matches; ++pi) {
+        auto found = find_in_page_text(read_page_text(pi), pi, query_utf8, match_case,
+                                       max_matches - static_cast<int>(matches.size()));
+        std::move(found.begin(), found.end(), std::back_inserter(matches));
     }
-
-    const auto wquery = utf8_to_utf16(query_utf8);
-    const unsigned long flags = match_case ? FPDF_MATCHCASE : 0;
-    const int pages = page_count();
-
-    for (int pi = 0; pi < pages && static_cast<int>(matches.size()) < max_matches; ++pi) {
-        FPDF_PAGE page = FPDF_LoadPage(static_cast<FPDF_DOCUMENT>(doc_), pi);
-        if (page == nullptr) {
-            continue;
-        }
-        FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
-        if (tp != nullptr) {
-            const int total_chars = FPDFText_CountChars(tp);
-            FPDF_SCHHANDLE sh = FPDFText_FindStart(tp, wquery.data(), flags, 0);
-            if (sh != nullptr) {
-                while (FPDFText_FindNext(sh) && static_cast<int>(matches.size()) < max_matches) {
-                    SearchMatch m{};
-                    m.page_index = pi;
-                    m.char_index = FPDFText_GetSchResultIndex(sh);
-                    m.char_count = FPDFText_GetSchCount(sh);
-
-                    const int snip_start = std::max(0, m.char_index - 24);
-                    const int snip_end = std::min(total_chars, m.char_index + m.char_count + 32);
-                    const int snip_len = std::max(0, snip_end - snip_start);
-                    if (snip_len > 0) {
-                        std::vector<unsigned short> sbuf(static_cast<std::size_t>(snip_len) + 1, 0);
-                        FPDFText_GetText(tp, snip_start, snip_len, sbuf.data());
-                        m.snippet = utf16_to_utf8(sbuf.data(), sbuf.size());
-                        for (char& ch : m.snippet) {
-                            if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
-                        }
-                    }
-
-                    const int rc = FPDFText_CountRects(tp, m.char_index, m.char_count);
-                    for (int ri = 0; ri < rc; ++ri) {
-                        double l = 0, t = 0, r = 0, b = 0;
-                        if (FPDFText_GetRect(tp, ri, &l, &t, &r, &b)) {
-                            m.boxes.push_back(PageSpace::of(page).to_display(
-                                PdfRect{static_cast<float>(l), static_cast<float>(b),
-                                        static_cast<float>(r), static_cast<float>(t)}).normalized());
-                        }
-                    }
-                    matches.push_back(std::move(m));
-                }
-                FPDFText_FindClose(sh);
-            }
-            FPDFText_ClosePage(tp);
-        }
-        FPDF_ClosePage(page);
-    }
-
     return matches;
 }
 
 std::string PdfDocument::extract_text_in_rect(int page_index, PdfRect pdf_rect) const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     if (doc_ == nullptr || page_index < 0 || page_index >= page_count()) {
         return {};
     }
@@ -884,6 +1046,7 @@ bool PdfDocument::export_page_png(int page_index,
                                   const std::vector<MarkupItem>& markups,
                                   const std::filesystem::path& out_png,
                                   std::string* error_out) const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     if (doc_ == nullptr || file_bytes_.empty() || page_index < 0 || page_index >= page_count()) {
         if (error_out != nullptr) *error_out = "No valid page open.";
         return false;
@@ -945,6 +1108,7 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
                             const std::vector<MarkupItem>& markups,
                             std::string* error_out,
                             bool flatten) const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     if (doc_ == nullptr || file_bytes_.empty()) {
         if (error_out != nullptr) *error_out = "No document open.";
         return false;
@@ -1029,6 +1193,7 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
 bool PdfDocument::extract_pages(std::string_view page_range,
                                 const std::filesystem::path& out_path,
                                 std::string* error_out) const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     if (doc_ == nullptr) {
         if (error_out != nullptr) *error_out = "No document open.";
         return false;
@@ -1065,6 +1230,7 @@ bool PdfDocument::extract_pages(std::string_view page_range,
 bool PdfDocument::merge_with_pdf(const std::filesystem::path& append_pdf_path,
                                  const std::filesystem::path& out_path,
                                  std::string* error_out) const {
+    std::lock_guard<std::recursive_mutex> pdfium_lock(g_pdfium_mutex);
     if (doc_ == nullptr) {
         if (error_out != nullptr) *error_out = "No document open.";
         return false;
@@ -1360,6 +1526,19 @@ static std::string pdf_csv_escape(std::string_view s) {
     return out;
 }
 
+// How many pins each named count has, in order of first use.
+static std::vector<std::pair<std::string, int>> count_totals(const std::vector<MarkupItem>& markups) {
+    std::vector<std::pair<std::string, int>> totals;
+    for (const auto& m : markups) {
+        if (m.kind != MarkupKind::CountPin) continue;
+        const std::string name = m.group.empty() ? "Count 1" : m.group;
+        auto it = std::find_if(totals.begin(), totals.end(), [&](const auto& t) { return t.first == name; });
+        if (it == totals.end()) it = totals.insert(totals.end(), {name, 0});
+        ++it->second;
+    }
+    return totals;
+}
+
 bool export_markups_csv(const std::vector<MarkupItem>& markups,
                         const std::filesystem::path& out_path,
                         const std::vector<BookmarkItem>& bookmarks) {
@@ -1372,7 +1551,7 @@ bool export_markups_csv(const std::vector<MarkupItem>& markups,
         return "Page " + std::to_string(page_idx + 1);
     };
 
-    out << "ID,Page,Sheet,Type,TextOrMeasurement,Author\n";
+    out << "ID,Page,Sheet,Type,TextOrMeasurement,Author,Count\n";
     int measure_count = 0, area_count = 0, count_pins = 0, callouts = 0, comments = 0;
     for (const auto& m : markups) {
         if (m.kind == MarkupKind::MeasureLine) ++measure_count;
@@ -1385,14 +1564,18 @@ bool export_markups_csv(const std::vector<MarkupItem>& markups,
             << pdf_csv_escape(sheet_for_page(m.page_index)) << ','
             << pdf_csv_escape(markup_kind_name(m.kind)) << ','
             << pdf_csv_escape(m.text) << ','
-            << pdf_csv_escape(m.author) << '\n';
+            << pdf_csv_escape(m.author) << ','
+            << pdf_csv_escape(m.group) << '\n';
     }
-    out << "\nSUMMARY,TotalMarkups," << markups.size() << ",,,\n";
-    out << "SUMMARY,Measurements," << measure_count << ",,,\n";
-    out << "SUMMARY,AreaTakeoffs," << area_count << ",,,\n";
-    out << "SUMMARY,CountPins," << count_pins << ",,,\n";
-    out << "SUMMARY,Callouts," << callouts << ",,,\n";
-    out << "SUMMARY,Comments," << comments << ",,,\n";
+    out << "\nSUMMARY,TotalMarkups," << markups.size() << ",,,,\n";
+    out << "SUMMARY,Measurements," << measure_count << ",,,,\n";
+    out << "SUMMARY,AreaTakeoffs," << area_count << ",,,,\n";
+    out << "SUMMARY,CountPins," << count_pins << ",,,,\n";
+    for (const auto& [name, n] : count_totals(markups)) {
+        out << "SUMMARY," << pdf_csv_escape("Count: " + name) << ',' << n << ",,,,\n";
+    }
+    out << "SUMMARY,Callouts," << callouts << ",,,,\n";
+    out << "SUMMARY,Comments," << comments << ",,,,\n";
     out.flush();
     return static_cast<bool>(out);
 }
@@ -1412,10 +1595,12 @@ bool export_markups_markdown(const std::vector<MarkupItem>& markups,
             if (ch == '\r' || ch == '\n') ch = ' ';
             else if (ch == '|') ch = '/';
         }
-        out << "| " << (m.page_index + 1) << " | " << markup_kind_name(m.kind) << " | " << txt << " |\n";
+        out << "| " << (m.page_index + 1) << " | " << markup_kind_name(m.kind) << " | "
+            << (m.group.empty() ? "" : m.group + " #") << txt << " |\n";
     }
     if (counts > 0) {
-        out << "\nTotal Count Pins: " << counts << "\n";
+        out << "\nTotal Count Pins: " << counts << "\n\n";
+        for (const auto& [name, n] : count_totals(markups)) out << "- " << name << ": " << n << "\n";
     }
     out.flush();
     return static_cast<bool>(out);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -46,6 +47,26 @@ struct SearchMatch {
     std::vector<PdfRect> boxes;
 };
 
+// The text of one page, prepared for searching: runs of white space are a single space, and curly
+// quotes and long dashes are plain ones. Every character has its box, in quarter points as displayed.
+struct PageText {
+    std::u16string text;
+    std::vector<std::array<std::int16_t, 4>> boxes; // left, bottom, right, top; all zero for white space
+};
+
+// Searches text that has already been read, so it needs no document and is quick.
+std::vector<SearchMatch> find_in_page_text(const PageText& page, int page_index, std::string_view query_utf8,
+                                           bool match_case, int max_matches);
+
+// A place on a page that leads to another sheet of the same file.
+struct SheetLink {
+    PdfRect box;
+    int target_page = -1;
+    std::string detail;               // "3" in "3/M5.01", if given
+    bool has_spot = false;            // the link names a point on the target page
+    float spot_x = 0.0f, spot_y = 0.0f;
+};
+
 enum class MarkupKind : std::uint8_t {
     StampPaste = 0,
     CommentNote = 1,
@@ -75,9 +96,11 @@ struct MarkupItem {
     float font_size = 14.0f;
     std::string text;
     std::string author;
+    std::string group; // CountPin: name of the count it belongs to
     PageBitmap stamp_bitmap; // High-DPI BGRA snapshot for StampPaste
 };
 
+// Safe to use from several threads: calls into PDFium, which is not thread-safe, run one at a time.
 class PdfDocument {
 public:
     PdfDocument();
@@ -99,9 +122,20 @@ public:
     bool page_size_pts(int page_index, float& width, float& height) const;
 
     PageBitmap render_page(int page_index, float scale, int rotation_steps = 0) const;
+    // Part of the page at full sharpness, at any scale. x, y, width and height are pixels of the whole
+    // rotated page at `scale`, measured from its top-left corner.
+    PageBitmap render_region(int page_index, float scale, int rotation_steps,
+                             int x, int y, int width, int height) const;
+    // render_page() never makes an image larger than this on either side.
+    static constexpr float kMaxPagePixels = 4096.0f;
     PageBitmap copy_region(int page_index, PdfRect pdf_rect, float dpi_scale = 2.5f) const;
 
     std::vector<BookmarkItem> read_outline() const;
+    // Links stored in the file that lead to another page. Web addresses are left out.
+    std::vector<SheetLink> read_links(int page_index) const;
+    std::string page_label(int page_index) const;
+    // Safe to call from a background thread.
+    PageText read_page_text(int page_index) const;
     std::vector<SearchMatch> search_text(std::string_view query_utf8,
                                          bool match_case = false,
                                          int max_matches = 500) const;
@@ -132,6 +166,8 @@ private:
     void* doc_ = nullptr; // FPDF_DOCUMENT
     std::filesystem::path path_;
     std::vector<MarkupItem> saved_markups_;
+    int page_count_ = 0;
+    mutable std::vector<std::pair<float, float>> page_sizes_; // filled on demand; width 0 = not read yet
     std::vector<std::uint8_t> file_bytes_;
     std::filesystem::file_time_type loaded_mtime_{};
     bool has_loaded_mtime_ = false;

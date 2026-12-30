@@ -142,7 +142,7 @@ int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesy
     add(MarkupKind::RevisionCloud, {300, 280, 470, 360}, "Rev 2");
     add(MarkupKind::MeasureLine, {60, 405, 280, 405}, "12'-0\"");
     add(MarkupKind::AreaPolygon, {}, "100.0 sq ft").points = {{60, 430}, {220, 430}, {220, 540}, {60, 540}};
-    add(MarkupKind::CountPin, {188, 438, 210, 460}, "7");
+    add(MarkupKind::CountPin, {188, 438, 210, 460}, "7").group = "VAV boxes, L3";
     add(MarkupKind::Callout, {300, 200, 380, 250}, "Check this");
 
     const auto marked = tmp / "annots.pdf";
@@ -196,6 +196,7 @@ int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesy
         CHECK(a.uid == b.uid);
         CHECK(a.text == b.text);
         CHECK(a.author == b.author);
+        CHECK(a.group == b.group);
         CHECK(a.color_rgba == b.color_rgba);
         CHECK(close_to(a.stroke_width, b.stroke_width) && close_to(a.font_size, b.font_size));
         CHECK(a.points.size() == b.points.size());

@@ -31,6 +31,7 @@ namespace {
 constexpr const char* kKeyKind = "HBKind";   // markup_kind_name()
 constexpr const char* kKeyGeo = "HBGeo";     // markup rect, then annotation /Rect as we wrote it
 constexpr const char* kKeyData = "HBData";   // rgba stroke_width font_size
+constexpr const char* kKeyGroup = "HBGroup"; // which count a pin belongs to
 constexpr const char* kKeyPoints = "HBPts";  // x y x y ...
 constexpr const char* kKeyPopup = "HBPopup"; // on a comment's pop-up: the comment's uid
 constexpr const char* kKeyIndex = "HBIdx";   // removed again by upgrade_annotations()
@@ -623,6 +624,7 @@ bool create_markup_annotation(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupIte
     set_string(annot, kKeyGeo, nums({m.rect.left, m.rect.bottom, m.rect.right, m.rect.top,
                                      ar.left, ar.bottom, ar.right, ar.top}));
     set_string(annot, kKeyData, std::to_string(m.color_rgba) + " " + num(m.stroke_width) + " " + num(m.font_size));
+    if (!m.group.empty()) set_string(annot, kKeyGroup, m.group);
     if (!m.points.empty()) set_string(annot, kKeyPoints, nums(flat_points(m.points)));
     set_string(annot, kKeyIndex, std::to_string(index));
 
@@ -872,6 +874,7 @@ bool read_markup_annotation(FPDF_DOCUMENT, FPDF_PAGE page, FPDF_ANNOTATION annot
         if (!rich.empty() && without_spaces(rich) == without_spaces(m.text)) m.text = rich;
     }
     m.author = get_string(annot, "T");
+    m.group = get_string(annot, kKeyGroup);
     out = std::move(m);
     return true;
 }
@@ -905,7 +908,7 @@ bool same_markup(const MarkupItem& a, const MarkupItem& b) {
     return a.uid == b.uid && a.page_index == b.page_index && a.kind == b.kind && a.rect.left == b.rect.left &&
            a.rect.bottom == b.rect.bottom && a.rect.right == b.rect.right && a.rect.top == b.rect.top &&
            a.points == b.points && a.color_rgba == b.color_rgba && a.stroke_width == b.stroke_width &&
-           a.font_size == b.font_size && a.text == b.text && a.author == b.author &&
+           a.font_size == b.font_size && a.text == b.text && a.author == b.author && a.group == b.group &&
            a.stamp_bitmap.width == b.stamp_bitmap.width && a.stamp_bitmap.height == b.stamp_bitmap.height &&
            a.stamp_bitmap.bgra == b.stamp_bitmap.bgra;
 }
