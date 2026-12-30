@@ -145,6 +145,42 @@ struct BatchConvertJob {
     }
 };
 
+// Making a PDF of many photos takes a while, so the window must not wait for it.
+struct PdfJob {
+    std::atomic<bool> running{false};
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> done{false};
+    std::string message;
+    std::thread worker;
+
+    ~PdfJob() {
+        cancel.store(true);
+        if (worker.joinable()) worker.join();
+    }
+
+    void start(std::vector<std::filesystem::path> images, hb::convert::ConvertOptions opts, std::filesystem::path to) {
+        if (running.load()) return;
+        if (worker.joinable()) worker.join();
+        cancel.store(false);
+        running.store(true);
+        worker = std::thread([this, images = std::move(images), opts = std::move(opts), to = std::move(to)] {
+            std::string err;
+            std::vector<std::filesystem::path> left_out;
+            if (!hb::convert::combine_images_to_pdf(images, opts, to, &err, &left_out, &cancel)) {
+                message = "PDF export failed: " + err;
+            } else {
+                message = "Exported photo submittal PDF: " + hb::path_utf8(to);
+                if (!left_out.empty()) {
+                    message = "PDF made, but " + std::to_string(left_out.size()) + " of " + std::to_string(images.size()) +
+                              " pictures could not be read and are missing, such as " + hb::path_utf8(left_out.front().filename()) + ".";
+                }
+            }
+            done.store(true);
+            running.store(false);
+        });
+    }
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -234,6 +270,7 @@ int main(int argc, char** argv) {
     std::string toast = "Drop JPG / PNG / BMP files or folders here - EXIF auto-oriented & GPS/EXIF stripped.";
 
     BatchConvertJob batch_job;
+    PdfJob pdf_job;
     int selected_row = -1;
     int selected_queue_row = -1;
     std::uint64_t est_before = 0, est_after = 0;
@@ -304,10 +341,11 @@ int main(int argc, char** argv) {
 
     while (running) {
         const bool job_busy = batch_job.running.load(std::memory_order_acquire);
+        const bool pdf_busy = pdf_job.running.load();
         SDL_Event ev;
         const bool got_ev = !screenshot_path.empty()
                                 ? SDL_PollEvent(&ev)
-                                : ((job_busy || idle_frames > 0)
+                                : ((job_busy || pdf_busy || idle_frames > 0)
                                        ? SDL_WaitEventTimeout(&ev, 16)
                                        : SDL_WaitEvent(&ev));
         if (got_ev) {
@@ -368,12 +406,15 @@ int main(int argc, char** argv) {
                 const auto pdf_dst = fs_path_from_utf8(pdf_pick.paths.front());
                 pdf_pick.has_value = false;
                 sync_opts();
-                std::string err;
-                toast = hb::convert::combine_images_to_pdf(queue, opts, pdf_dst, &err)
-                            ? ("Exported photo submittal PDF: " + hb::path_utf8(pdf_dst))
-                            : ("PDF export failed: " + err);
+                pdf_job.start(queue, opts, pdf_dst);
+                toast = "Making the PDF...";
                 needs_redraw = true;
             }
+        }
+        if (pdf_job.done.exchange(false)) {
+            toast = pdf_job.message;
+            needs_redraw = true;
+            idle_frames = 3;
         }
         {
             std::lock_guard<std::mutex> lock(batch_job.mutex);
@@ -431,7 +472,7 @@ int main(int argc, char** argv) {
         }
         hb::ui::same_line_wrap(106.0f, 6.0f);
         ImGui::BeginDisabled(queue.empty());
-        if (ImGui::Button("Export PDF...")) {
+        if (ImGui::Button(pdf_busy ? "Making PDF...###pdf" : "Export PDF...###pdf") && !pdf_busy) {
             static constexpr SDL_DialogFileFilter kPdf[] = {{"PDF document", "pdf"}, {"All files", "*"}};
             hb::ui::show_save_dialog(on_picked, &pdf_pick, window, kPdf, 2, "field_photos.pdf");
         }
@@ -610,6 +651,10 @@ int main(int argc, char** argv) {
                         ImGui::TextColored(hb::ui::warn_fg(dark), "Skipped (exists)");
                     } else if (r.ok && opts.rename_only) {
                         ImGui::TextColored(hb::ui::ok_fg(dark), "Renamed");
+                    } else if (r.ok && r.over_target) {
+                        ImGui::TextColored(hb::ui::warn_fg(dark), "Over the size limit");
+                    } else if (r.ok && r.bytes_after > r.bytes_before && r.bytes_before > 0) {
+                        ImGui::Text("%.0f%% larger", 100.0 * (static_cast<double>(r.bytes_after) / static_cast<double>(r.bytes_before) - 1.0));
                     } else if (r.ok && r.bytes_before > 0) {
                         const double pct = 100.0 * (1.0 - static_cast<double>(r.bytes_after) / static_cast<double>(r.bytes_before));
                         ImGui::TextColored(hb::ui::ok_fg(dark), "%.0f%% smaller", pct);

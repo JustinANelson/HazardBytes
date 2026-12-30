@@ -229,6 +229,34 @@ static FPDF_DOCUMENT load_scratch(std::vector<std::uint8_t>& bytes) {
     return FPDF_LoadMemDocument64(bytes.data(), bytes.size(), nullptr);
 }
 
+// PDFium ends the whole program if FPDFPage_GenerateContent() is called while any page of the document,
+// not only the one being changed, is unreadable. Returns the first such page, or -1.
+static int first_unreadable_page(FPDF_DOCUMENT doc) {
+    const int pages = FPDF_GetPageCount(doc);
+    for (int i = 0; i < pages; ++i) {
+        FS_SIZEF size{};
+        if (!FPDF_GetPageSizeByIndexF(doc, i, &size)) return i;
+    }
+    return -1;
+}
+
+// Moves the page to a document of its own if the one it is in has unreadable pages, so it can be drawn on.
+// False if that is not possible; `doc` stays valid either way.
+static bool isolate_from_unreadable_pages(FPDF_DOCUMENT& doc, int& page_index) {
+    if (first_unreadable_page(doc) < 0) return true;
+    FPDF_DOCUMENT single = FPDF_CreateNewDocument();
+    if (single == nullptr) return false;
+    const std::string number = std::to_string(page_index + 1);
+    if (!FPDF_ImportPages(single, doc, number.c_str(), 0)) {
+        FPDF_CloseDocument(single);
+        return false;
+    }
+    FPDF_CloseDocument(doc);
+    doc = single;
+    page_index = 0;
+    return true;
+}
+
 void build_markup_objects(FPDF_DOCUMENT doc, FPDF_PAGE page, const MarkupItem& m,
                           const std::function<void(FPDF_PAGEOBJECT)>& emit) {
     unsigned int r = 225, g = 29, b = 72, a = 255;
@@ -1064,7 +1092,8 @@ bool PdfDocument::export_page_png(int page_index,
         return false;
     }
 
-    FPDF_PAGE page = FPDF_LoadPage(tmp_doc, page_index);
+    int page_in_tmp = page_index;
+    FPDF_PAGE page = isolate_from_unreadable_pages(tmp_doc, page_in_tmp) ? FPDF_LoadPage(tmp_doc, page_in_tmp) : nullptr;
     if (page == nullptr) {
         FPDF_CloseDocument(tmp_doc);
         if (error_out != nullptr) *error_out = "Failed to load page for PNG export.";
@@ -1126,6 +1155,14 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
         return false;
     }
 
+    if (const int bad = flatten ? first_unreadable_page(save_doc) : -1; bad >= 0) {
+        FPDF_CloseDocument(save_doc);
+        if (error_out != nullptr) {
+            *error_out = "Page " + std::to_string(bad + 1) + " of this PDF is damaged, so markups cannot be flattened. A normal save works.";
+        }
+        return false;
+    }
+
     std::map<int, std::vector<const MarkupItem*>> by_page;
     for (const auto& m : saved_markups_) by_page[m.page_index]; // may need removing even if none are left
     for (const auto& m : markups) by_page[m.page_index].push_back(&m);
@@ -1183,13 +1220,19 @@ bool PdfDocument::save_copy(const std::filesystem::path& out_path,
     }
 
     // Without this step the markups are still correct-looking, movable stamps, so failure is not fatal.
+    const auto opens_again = [pages](std::vector<std::uint8_t>& file) {
+        FPDF_DOCUMENT check = load_scratch(file);
+        if (check == nullptr) return false;
+        const bool intact = FPDF_GetPageCount(check) == pages;
+        FPDF_CloseDocument(check);
+        return intact;
+    };
     std::vector<std::uint8_t> upgraded = bytes;
-    if (upgrade_annotations(upgraded, created)) {
-        if (FPDF_DOCUMENT check = load_scratch(upgraded); check != nullptr) {
-            const bool intact = FPDF_GetPageCount(check) == pages;
-            FPDF_CloseDocument(check);
-            if (intact) bytes = std::move(upgraded);
-        }
+    if (upgrade_annotations(upgraded, created) && opens_again(upgraded)) {
+        bytes = std::move(upgraded);
+    } else if (!opens_again(bytes)) { // it may be about to replace the only good copy
+        if (error_out != nullptr) *error_out = "This PDF is damaged and the saved copy could not be opened again, so nothing was written.";
+        return false;
     }
     return write_bytes(out_path, bytes, error_out);
 }
@@ -1213,7 +1256,8 @@ void* compose_view(const std::vector<ViewPart>& parts, std::string* error_out) {
         }
         std::vector<std::uint8_t> scratch = part.doc->file_bytes_;
         FPDF_DOCUMENT src = load_scratch(scratch);
-        FPDF_PAGE page = src != nullptr ? FPDF_LoadPage(src, part.page_index) : nullptr;
+        int page_in_src = part.page_index;
+        FPDF_PAGE page = src != nullptr && isolate_from_unreadable_pages(src, page_in_src) ? FPDF_LoadPage(src, page_in_src) : nullptr;
         if (page == nullptr) {
             if (src != nullptr) FPDF_CloseDocument(src);
             return fail(out, "Failed to load the sheet.");
@@ -1236,7 +1280,7 @@ void* compose_view(const std::vector<ViewPart>& parts, std::string* error_out) {
         FPDFPage_SetRotation(page, ((FPDFPage_GetRotation(page) + part.rotation_steps) % 4 + 4) % 4);
         FPDF_ClosePage(page);
 
-        const std::string number = std::to_string(part.page_index + 1);
+        const std::string number = std::to_string(page_in_src + 1);
         const bool imported = FPDF_ImportPages(out, src, number.c_str(), static_cast<int>(n));
         FPDF_CloseDocument(src);
         if (!imported) return fail(out, "Failed to copy the sheet.");

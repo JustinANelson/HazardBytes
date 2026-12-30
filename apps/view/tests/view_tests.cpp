@@ -54,6 +54,32 @@ int main() {
     }
     CHECK(got && !pref.empty() && pref.info.width == 120);
 
+    // Quick browsing: only the last request counts, and nothing gets mixed up
+    for (int i = 0; i < 50; ++i) { pf.request(p1); pf.request(p2); pf.request(p10); }
+    got = false;
+    for (int i = 0; i < 200 && !got; ++i) {
+        got = pf.take_if_ready(p10, pref);
+        if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(got && pref.info.path == p10);
+    pf.request(tmp / "missing.png");
+    pf.cancel();
+    pf.request(p2); // still works after cancel
+    pf.cancel();
+
+    // 4. Pictures wider than a graphics card takes are shrunk for display
+    {
+        const int w = 20000, h = 3;
+        hb::view::DecodedImage big;
+        big.info.width = w;
+        big.info.height = h;
+        big.rgba.assign(static_cast<std::size_t>(w) * h * 4u, 100);
+        const auto small = hb::view::shrink_to_side(big, 16384);
+        CHECK(small.info.width == 10000 && small.info.height == 1 && small.rgba.size() == 40000u);
+        CHECK(small.rgba[0] == 100 && small.rgba.back() == 100);
+        CHECK(hb::view::shrink_to_side(big, 20000).empty());
+    }
+
     std::filesystem::remove_all(tmp, ec);
     std::cout << "All hb_view_tests passed.\n";
     return 0;

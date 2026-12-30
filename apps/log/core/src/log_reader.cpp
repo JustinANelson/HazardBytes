@@ -225,19 +225,60 @@ bool search_pieces(const std::string& line, const std::regex& re, const std::ato
 
 } // namespace
 
+#ifdef _WIN32
+static HANDLE open_shared(const std::filesystem::path& path, DWORD access) {
+    return CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+}
+#endif
+
+static std::string utf16_to_utf8(const std::uint8_t* p, std::size_t bytes, bool big_endian) {
+    std::string out;
+    out.reserve(bytes / 2);
+    const auto unit = [&](std::size_t i) {
+        return static_cast<std::uint32_t>(big_endian ? (p[i] << 8 | p[i + 1]) : (p[i + 1] << 8 | p[i]));
+    };
+    for (std::size_t i = 0; i + 1 < bytes; i += 2) {
+        std::uint32_t c = unit(i);
+        if (c >= 0xD800 && c < 0xDC00 && i + 3 < bytes && unit(i + 2) >= 0xDC00 && unit(i + 2) < 0xE000) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (unit(i + 2) - 0xDC00);
+            i += 2;
+        } else if (c >= 0xD800 && c < 0xE000) {
+            c = 0xFFFD;
+        }
+        if (c < 0x80) out.push_back(static_cast<char>(c));
+        else if (c < 0x800) { out.push_back(static_cast<char>(0xC0 | c >> 6)); out.push_back(static_cast<char>(0x80 | (c & 63))); }
+        else if (c < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | c >> 12));
+            out.push_back(static_cast<char>(0x80 | (c >> 6 & 63)));
+            out.push_back(static_cast<char>(0x80 | (c & 63)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | c >> 18));
+            out.push_back(static_cast<char>(0x80 | (c >> 12 & 63)));
+            out.push_back(static_cast<char>(0x80 | (c >> 6 & 63)));
+            out.push_back(static_cast<char>(0x80 | (c & 63)));
+        }
+    }
+    return out;
+}
+
 LogFile::~LogFile() {
     close();
 }
 
-bool LogFile::open(const std::filesystem::path& path, std::string* err) {
+bool LogFile::open(const std::filesystem::path& path, std::string* err,
+                   const std::atomic<bool>* cancel, std::atomic<std::uint64_t>* progress) {
     close();
 #ifdef _WIN32
-    HANDLE h = CreateFileW(
-        path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    HANDLE h = open_shared(path, GENERIC_READ);
     if (h == INVALID_HANDLE_VALUE) {
-        if (err) *err = "Unable to open log file (error " + std::to_string(GetLastError()) + ").";
+        const DWORD code = GetLastError();
+        if (err) {
+            *err = code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND ? "This log file does not exist."
+                   : code == ERROR_ACCESS_DENIED                                ? "Windows does not allow reading this log file."
+                   : code == ERROR_SHARING_VIOLATION                            ? "Another program keeps this log file locked."
+                                                                                : "Unable to open log file (error " + std::to_string(code) + ").";
+        }
         return false;
     }
     handle_ = h;
@@ -250,8 +291,12 @@ bool LogFile::open(const std::filesystem::path& path, std::string* err) {
 #endif
     path_ = path;
     file_size_ = query_disk_size();
-    index_from(0, true);
     first_bytes_ = read_first_bytes();
+    index_from(0, true, cancel, progress);
+    if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+        close();
+        return false;
+    }
     return true;
 }
 
@@ -280,8 +325,8 @@ void LogFile::close() {
     indexed_bytes_ = 0;
     ends_with_newline_ = true;
     line_offsets_.clear();
-    cache_buf_.clear();
-    cache_start_ = 0;
+    first_bytes_.clear();
+    cache_ = {};
 }
 
 bool LogFile::is_open() const {
@@ -311,11 +356,13 @@ bool LogFile::read_at(std::uint64_t offset, std::uint8_t* dst, std::size_t count
     if (count == 0) return true;
 #ifdef _WIN32
     if (!handle_) return false;
-    LARGE_INTEGER li{};
-    li.QuadPart = static_cast<LONGLONG>(offset);
-    if (!SetFilePointerEx(static_cast<HANDLE>(handle_), li, nullptr, FILE_BEGIN)) return false;
+    OVERLAPPED at{}; // the position goes with the call, so two threads can read at once
+    at.Offset = static_cast<DWORD>(offset);
+    at.OffsetHigh = static_cast<DWORD>(offset >> 32);
     DWORD got = 0;
-    if (!ReadFile(static_cast<HANDLE>(handle_), dst, static_cast<DWORD>(count), &got, nullptr)) return false;
+    if (!ReadFile(static_cast<HANDLE>(handle_), dst, static_cast<DWORD>(count), &got, &at)) {
+        return GetLastError() == ERROR_HANDLE_EOF;
+    }
     bytes_read = got;
     return true;
 #else
@@ -327,89 +374,136 @@ bool LogFile::read_at(std::uint64_t offset, std::uint8_t* dst, std::size_t count
 #endif
 }
 
-void LogFile::index_from(std::uint64_t start_offset, bool reset) {
+void LogFile::index_from(std::uint64_t start_offset, bool reset,
+                         const std::atomic<bool>* cancel, std::atomic<std::uint64_t>* progress) {
     if (reset) {
         line_offsets_.clear();
         ends_with_newline_ = true;
         indexed_bytes_ = 0;
-        cache_buf_.clear();
-        cache_start_ = 0;
     }
-    const std::uint64_t target_size = file_size_;
-    if (target_size == 0) return;
+    cache_ = {};
+    if (start_offset == 0) {
+        const auto& b = first_bytes_;
+        encoding_ = b.size() >= 2 && b[0] == 0xFF && b[1] == 0xFE   ? Encoding::Utf16Le
+                    : b.size() >= 2 && b[0] == 0xFE && b[1] == 0xFF ? Encoding::Utf16Be
+                                                                    : Encoding::Bytes;
+    }
+    const bool wide = encoding_ != Encoding::Bytes;
+    const std::uint64_t target_size = wide ? file_size_ & ~std::uint64_t{1} : file_size_;
+    if (start_offset >= target_size) return;
 
-    std::vector<std::uint8_t> buf(std::min<std::size_t>(kIndexChunkBytes, static_cast<std::size_t>(target_size - start_offset)));
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(std::min<std::uint64_t>(kIndexChunkBytes, target_size - start_offset)));
     std::uint64_t pos = start_offset;
     while (pos < target_size) {
-        const std::size_t want = static_cast<std::size_t>(
-            std::min<std::uint64_t>(buf.size(), target_size - pos));
+        if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) break;
+        const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), target_size - pos));
         std::size_t got = 0;
-        if (!read_at(pos, buf.data(), want, got) || got == 0) break;
-
-        for (std::size_t i = 0; i < got; ++i) {
-            if (ends_with_newline_) {
-                line_offsets_.push_back(pos + i);
-                ends_with_newline_ = false;
+        if (!read_at(pos, buf.data(), want, got)) got = 0;
+        if (wide) got &= ~std::size_t{1};
+        if (got == 0) {
+            file_size_ = pos; // the rest cannot be read now; the next check tries again
+            break;
+        }
+        if (wide) {
+            const std::size_t low = encoding_ == Encoding::Utf16Le ? 0 : 1;
+            for (std::size_t i = 0; i < got; i += 2) {
+                if (ends_with_newline_) line_offsets_.push_back(pos + i);
+                ends_with_newline_ = buf[i + low] == '\n' && buf[i + 1 - low] == 0;
             }
-            if (buf[i] == '\n') {
-                ends_with_newline_ = true;
+        } else {
+            for (std::size_t i = 0; i < got;) {
+                if (ends_with_newline_) line_offsets_.push_back(pos + i);
+                const void* nl = std::memchr(buf.data() + i, '\n', got - i);
+                ends_with_newline_ = nl != nullptr;
+                if (nl == nullptr) break;
+                i = static_cast<std::size_t>(static_cast<const std::uint8_t*>(nl) - buf.data()) + 1;
             }
         }
         pos += got;
+        if (progress != nullptr) progress->store(pos, std::memory_order_relaxed);
     }
     indexed_bytes_ = pos;
+}
+
+// Log rotation often renames the file and starts a new one. The open handle would stay with the old file.
+bool LogFile::switch_to_replacement() {
+#ifdef _WIN32
+    BY_HANDLE_FILE_INFORMATION mine{}, now{};
+    if (!GetFileInformationByHandle(static_cast<HANDLE>(handle_), &mine)) return false;
+    HANDLE h = open_shared(path_, GENERIC_READ);
+    if (h == INVALID_HANDLE_VALUE) return false; // gone, or not there yet
+    if (!GetFileInformationByHandle(h, &now) ||
+        (mine.dwVolumeSerialNumber == now.dwVolumeSerialNumber && mine.nFileIndexHigh == now.nFileIndexHigh &&
+         mine.nFileIndexLow == now.nFileIndexLow)) {
+        CloseHandle(h);
+        return false;
+    }
+    CloseHandle(static_cast<HANDLE>(handle_));
+    handle_ = h;
+#else
+    struct stat mine{}, now{};
+    if (fstat(fd_, &mine) != 0 || stat(path_.c_str(), &now) != 0) return false;
+    if (mine.st_dev == now.st_dev && mine.st_ino == now.st_ino) return false;
+    const int fd = ::open(path_.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    ::close(fd_);
+    fd_ = fd;
+#endif
+    return true;
 }
 
 bool LogFile::check_for_updates(bool& truncated_out) {
     truncated_out = false;
     if (!is_open()) return false;
+    const bool replaced = switch_to_replacement();
     const std::uint64_t disk_sz = query_disk_size();
-    if (disk_sz == file_size_) return false;
-
+    const std::uint64_t prev_size = file_size_;
     const std::uint64_t prev_end = indexed_bytes_;
     const auto before = std::move(first_bytes_);
-    const bool shrunk = disk_sz < file_size_;
     file_size_ = disk_sz;
     first_bytes_ = read_first_bytes();
-    // A log that was started over can already be longer than the old one. Its beginning gives it away.
-    if (shrunk || first_bytes_.size() < before.size() || !std::equal(before.begin(), before.end(), first_bytes_.begin())) {
+    // A log that was started over can already be as long as the old one, or longer. Its beginning gives it away.
+    if (replaced || disk_sz < prev_size || first_bytes_.size() < before.size() ||
+        !std::equal(before.begin(), before.end(), first_bytes_.begin())) {
         truncated_out = true;
         index_from(0, true);
         return true;
     }
-    cache_buf_.clear();
+    if (disk_sz == prev_size) return false;
     index_from(prev_end, false);
     return true;
 }
 
-std::string LogFile::read_line(std::size_t line_idx, std::size_t max_bytes) const {
+std::string LogFile::read_line(std::size_t line_idx, std::size_t max_bytes, LineCache& cache) const {
     if (!is_open() || line_idx >= line_offsets_.size()) return {};
     const std::uint64_t start = line_offsets_[line_idx];
     const std::uint64_t raw_end = (line_idx + 1 < line_offsets_.size())
                                       ? line_offsets_[line_idx + 1]
                                       : file_size_;
     if (raw_end <= start) return {};
-    std::uint64_t len = std::min<std::uint64_t>(raw_end - start, max_bytes);
+    const std::uint64_t len = std::min<std::uint64_t>(raw_end - start, max_bytes);
 
     // Serve from sliding cache when covered
-    if (start < cache_start_ || start + len > cache_start_ + cache_buf_.size()) {
+    if (start < cache.start || start + len > cache.start + cache.bytes.size()) {
         const std::size_t fetch = static_cast<std::size_t>(
             std::min<std::uint64_t>(std::max<std::size_t>(kCacheBytes, static_cast<std::size_t>(len)),
                                     file_size_ - start));
-        cache_buf_.resize(fetch);
+        cache.bytes.resize(fetch);
         std::size_t got = 0;
-        read_at(start, cache_buf_.data(), fetch, got);
-        cache_buf_.resize(got);
-        cache_start_ = start;
+        read_at(start, cache.bytes.data(), fetch, got);
+        cache.bytes.resize(got);
+        cache.start = start;
     }
 
-    const std::size_t rel = static_cast<std::size_t>(start - cache_start_);
-    if (rel >= cache_buf_.size()) return {};
-    std::size_t avail = std::min<std::size_t>(static_cast<std::size_t>(len), cache_buf_.size() - rel);
-    while (avail > 0 && (cache_buf_[rel + avail - 1] == '\n' || cache_buf_[rel + avail - 1] == '\r')) {
-        --avail;
-    }
-    return std::string(reinterpret_cast<const char*>(cache_buf_.data() + rel), avail);
+    const std::size_t rel = static_cast<std::size_t>(start - cache.start);
+    if (rel >= cache.bytes.size()) return {};
+    const std::size_t avail = std::min<std::size_t>(static_cast<std::size_t>(len), cache.bytes.size() - rel);
+    const std::uint8_t* data = cache.bytes.data() + rel;
+    std::string line = encoding_ == Encoding::Bytes ? std::string(reinterpret_cast<const char*>(data), avail)
+                                                    : utf16_to_utf8(data, avail, encoding_ == Encoding::Utf16Be);
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+    if (line_idx == 0 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3); // byte order mark
+    return line;
 }
 
 std::vector<HighlightRule> default_highlight_rules() {
@@ -436,8 +530,10 @@ std::vector<std::size_t> filter_lines(const LogFile& file,
                                       bool case_sensitive,
                                       bool use_regex,
                                       std::atomic<bool>* cancel,
-                                      std::string* err) {
+                                      std::string* err,
+                                      std::size_t first_line) {
     std::vector<std::size_t> matches;
+    LogFile::LineCache cache; // the window reads lines of its own meanwhile
     if (!file.is_open() || query.empty()) return matches;
 
     std::regex re;
@@ -453,9 +549,9 @@ std::vector<std::size_t> filter_lines(const LogFile& file,
     }
 
     const std::size_t total = file.line_count();
-    for (std::size_t i = 0; i < total; ++i) {
+    for (std::size_t i = first_line; i < total; ++i) {
         if (cancel && cancel->load(std::memory_order_relaxed)) break;
-        const std::string line = file.read_line(i);
+        const std::string line = file.read_line(i, 32768, cache);
         const bool hit = use_regex ? search_pieces(line, re, cancel)
                                    : contains_substr(line, query, case_sensitive);
         if (hit) matches.push_back(i);

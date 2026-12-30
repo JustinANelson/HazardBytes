@@ -7,6 +7,16 @@
 #include "stb_image.h"
 #include "stb_image_write.h" // implementation lives in hb_common/src/image_io.cpp
 
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -16,6 +26,8 @@
 #include <sstream>
 #include <cwctype>
 #include <fstream>
+#include <limits>
+#include <new>
 #include <vector>
 
 namespace hb::convert {
@@ -52,37 +64,107 @@ std::uint32_t read_u32_end(const std::uint8_t* p, bool le) {
                  static_cast<std::uint32_t>(p[3]));
 }
 
-std::vector<std::uint8_t> resize_bilinear_rgba(const std::uint8_t* src, int sw, int sh, int dw, int dh) {
+// Which source pixels make up each target pixel. When shrinking, all of them count: looking at only the
+// nearest ones makes thin lines and lettering disappear.
+struct Weights {
+    std::vector<int> first;
+    std::vector<std::vector<float>> share;
+};
+
+Weights resize_weights(int from, int to) {
+    Weights w;
+    w.first.resize(static_cast<std::size_t>(to));
+    w.share.resize(static_cast<std::size_t>(to));
+    const double ratio = static_cast<double>(from) / to;
+    const double reach = std::max(1.0, ratio);
+    for (int i = 0; i < to; ++i) {
+        const double center = (i + 0.5) * ratio - 0.5;
+        const int lo = std::clamp(static_cast<int>(std::ceil(center - reach)), 0, from - 1);
+        const int hi = std::clamp(static_cast<int>(std::floor(center + reach)), lo, from - 1);
+        auto& share = w.share[static_cast<std::size_t>(i)];
+        double total = 0.0;
+        for (int k = lo; k <= hi; ++k) {
+            const double v = std::max(0.0, 1.0 - std::abs(k - center) / reach);
+            share.push_back(static_cast<float>(v));
+            total += v;
+        }
+        if (total <= 0.0) { share.assign(1, 1.0f); total = 1.0; }
+        for (float& v : share) v = static_cast<float>(v / total);
+        w.first[static_cast<std::size_t>(i)] = lo;
+    }
+    return w;
+}
+
+std::vector<std::uint8_t> resize_rgba(const std::uint8_t* src, int sw, int sh, int dw, int dh) {
     std::vector<std::uint8_t> dst(static_cast<std::size_t>(dw) * static_cast<std::size_t>(dh) * 4u);
-    const float sx_ratio = static_cast<float>(sw) / static_cast<float>(dw);
-    const float sy_ratio = static_cast<float>(sh) / static_cast<float>(dh);
-
+    const Weights across = resize_weights(sw, dw), down = resize_weights(sh, dh);
+    std::size_t tallest = 1;
+    for (const auto& s : down.share) tallest = std::max(tallest, s.size());
+    // Source rows already resized across, as they are needed for the next target rows too. Colors are weighted
+    // by their opacity, so whatever color hides in transparent pixels does not show at the edges.
+    std::vector<std::vector<float>> rows(tallest, std::vector<float>(static_cast<std::size_t>(dw) * 4u));
+    std::vector<int> row_in(tallest, -1);
+    std::vector<float> sum(static_cast<std::size_t>(dw) * 4u);
     for (int y = 0; y < dh; ++y) {
-        const float sy = std::clamp((static_cast<float>(y) + 0.5f) * sy_ratio - 0.5f, 0.0f, static_cast<float>(sh - 1));
-        const int y0 = static_cast<int>(std::floor(sy));
-        const int y1 = std::min(y0 + 1, sh - 1);
-        const float fy = sy - static_cast<float>(y0);
-
-        for (int x = 0; x < dw; ++x) {
-            const float sx = std::clamp((static_cast<float>(x) + 0.5f) * sx_ratio - 0.5f, 0.0f, static_cast<float>(sw - 1));
-            const int x0 = static_cast<int>(std::floor(sx));
-            const int x1 = std::min(x0 + 1, sw - 1);
-            const float fx = sx - static_cast<float>(x0);
-
-            const std::uint8_t* p00 = src + (static_cast<std::size_t>(y0) * sw + x0) * 4u;
-            const std::uint8_t* p10 = src + (static_cast<std::size_t>(y0) * sw + x1) * 4u;
-            const std::uint8_t* p01 = src + (static_cast<std::size_t>(y1) * sw + x0) * 4u;
-            const std::uint8_t* p11 = src + (static_cast<std::size_t>(y1) * sw + x1) * 4u;
-
-            std::uint8_t* dp = dst.data() + (static_cast<std::size_t>(y) * dw + x) * 4u;
-            for (int c = 0; c < 4; ++c) {
-                const float top = p00[c] * (1.0f - fx) + p10[c] * fx;
-                const float bot = p01[c] * (1.0f - fx) + p11[c] * fx;
-                dp[c] = static_cast<std::uint8_t>(std::clamp(top * (1.0f - fy) + bot * fy + 0.5f, 0.0f, 255.0f));
+        std::fill(sum.begin(), sum.end(), 0.0f);
+        const auto& vshare = down.share[static_cast<std::size_t>(y)];
+        for (std::size_t k = 0; k < vshare.size(); ++k) {
+            const int sy = down.first[static_cast<std::size_t>(y)] + static_cast<int>(k);
+            const std::size_t slot = static_cast<std::size_t>(sy) % tallest;
+            auto& row = rows[slot];
+            if (row_in[slot] != sy) {
+                row_in[slot] = sy;
+                const std::uint8_t* line = src + static_cast<std::size_t>(sy) * sw * 4u;
+                for (int x = 0; x < dw; ++x) {
+                    const auto& share = across.share[static_cast<std::size_t>(x)];
+                    const std::uint8_t* p = line + static_cast<std::size_t>(across.first[static_cast<std::size_t>(x)]) * 4u;
+                    float r = 0, g = 0, b = 0, a = 0;
+                    for (const float v : share) {
+                        const float pa = v * p[3];
+                        r += pa * p[0]; g += pa * p[1]; b += pa * p[2]; a += pa;
+                        p += 4;
+                    }
+                    float* d = row.data() + static_cast<std::size_t>(x) * 4u;
+                    d[0] = r; d[1] = g; d[2] = b; d[3] = a;
+                }
             }
+            const float v = vshare[k];
+            for (std::size_t n = 0; n < sum.size(); ++n) sum[n] += v * row[n];
+        }
+        std::uint8_t* d = dst.data() + static_cast<std::size_t>(y) * dw * 4u;
+        for (std::size_t n = 0; n < sum.size(); n += 4) {
+            const float a = sum[n + 3];
+            for (std::size_t c = 0; c < 3; ++c) {
+                d[n + c] = a > 0.0f ? static_cast<std::uint8_t>(std::clamp(sum[n + c] / a + 0.5f, 0.0f, 255.0f)) : 0;
+            }
+            d[n + 3] = static_cast<std::uint8_t>(std::clamp(a + 0.5f, 0.0f, 255.0f));
         }
     }
     return dst;
+}
+
+// JPG and BMP have no transparency. Without this, see-through areas come out black.
+void put_on_white(std::uint8_t* rgba, int w, int h) {
+    const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    for (std::size_t i = 0; i < n; ++i, rgba += 4) {
+        const unsigned a = rgba[3];
+        if (a == 255) continue;
+        for (int c = 0; c < 3; ++c) rgba[c] = static_cast<std::uint8_t>((rgba[c] * a + 255u * (255u - a) + 127u) / 255u);
+        rgba[3] = 255;
+    }
+}
+
+struct FreePixels {
+    void operator()(unsigned char* p) const { stbi_image_free(p); }
+};
+using Pixels = std::unique_ptr<unsigned char, FreePixels>;
+
+// What the encoders can take: they count bytes in int, and JPG sides have 16 bits.
+bool size_is_possible(int w, int h, OutputFormat format, std::string* why) {
+    const bool ok = static_cast<std::int64_t>(w) * h * 4 < std::numeric_limits<int>::max() - 1024 * 1024 &&
+                    (format != OutputFormat::Jpg || std::max(w, h) <= 65500);
+    if (!ok && why != nullptr) *why = "The result would be too large (" + std::to_string(w) + " x " + std::to_string(h) + ").";
+    return ok;
 }
 
 bool encode_jpg_mem(const std::uint8_t* rgba, int w, int h, int q, std::vector<std::uint8_t>& out_buf) {
@@ -357,35 +439,55 @@ std::filesystem::path resolve_output_path(const std::filesystem::path& src,
 
     // The user's "If exists" choice covers files from earlier. A source picture, or something this same
     // batch has just written, is never replaced: a.png and a.jpg would otherwise end up as one a_hb.jpg.
+    std::string stem = out_stem;
+    for (char& ch : stem) { // "Replace with" may hold anything; ':' would even hide the picture inside another file
+        if (static_cast<unsigned char>(ch) < 32 || std::string_view("<>:\"/\\|?*").find(ch) != std::string_view::npos) ch = '_';
+    }
     const auto name = [&](int n) {
-        return target_dir / utf8_path(out_stem + (n == 0 ? "" : " (" + std::to_string(n) + ")") + ext);
+        return target_dir / utf8_path(stem + (n == 0 ? "" : " (" + std::to_string(n) + ")") + ext);
     };
     std::filesystem::path dst = name(0);
     const bool there = std::filesystem::exists(dst, ec) && !ec;
     if (opts.rename_only && dst == src) return dst; // keeps its name
-    if (there && opts.conflict_action == ConflictAction::Skip) {
+    // "Skip" is about files from earlier too, not about another picture of this batch that ends up with the same name.
+    const bool ours = opts.taken != nullptr && opts.taken->is_result(dst);
+    if (there && !ours && opts.conflict_action == ConflictAction::Skip) {
         out_skip = true;
         return dst;
     }
     std::error_code same_ec;
     const bool is_source = there && std::filesystem::equivalent(dst, src, same_ec) && !same_ec;
     const bool may_replace = !there || (opts.conflict_action == ConflictAction::Overwrite && !is_source);
-    if (may_replace && (opts.taken == nullptr || opts.taken->claim(dst))) return dst;
+    if (may_replace && (opts.taken == nullptr || opts.taken->claim(dst, true))) return dst;
     for (int n = 1; n < 100000; ++n) {
         dst = name(n);
-        if (!std::filesystem::exists(dst, ec) && !ec && (opts.taken == nullptr || opts.taken->claim(dst))) return dst;
+        if (!std::filesystem::exists(dst, ec) && !ec && (opts.taken == nullptr || opts.taken->claim(dst, true))) return dst;
     }
     out_skip = true;
     return dst;
 }
 
-bool OutputNames::claim(const std::filesystem::path& p) {
+static std::wstring name_key(const std::filesystem::path& p) {
     std::error_code ec;
     const auto full = std::filesystem::absolute(p, ec);
     std::wstring key = (ec ? p : full).lexically_normal().make_preferred().wstring();
-    for (auto& ch : key) ch = static_cast<wchar_t>(std::towlower(static_cast<std::wint_t>(ch)));
+#ifdef _WIN32
+    CharLowerBuffW(key.data(), static_cast<DWORD>(key.size())); // accented letters too, unlike towlower()
+#endif
+    return key;
+}
+
+bool OutputNames::claim(const std::filesystem::path& p, bool is_result) {
+    auto key = name_key(p);
     std::lock_guard<std::mutex> lock(mutex_);
-    return names_.insert(std::move(key)).second;
+    return names_.emplace(std::move(key), is_result).second;
+}
+
+bool OutputNames::is_result(const std::filesystem::path& p) {
+    const auto key = name_key(p);
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = names_.find(key);
+    return it != names_.end() && it->second;
 }
 
 static bool is_supported_ext(const std::filesystem::path& p) {
@@ -512,11 +614,11 @@ void stamp_text_bottom_right_rgba(std::uint8_t* rgba, int w, int h, std::string_
     }
 }
 
-bool load_image_rgba_thumb(const std::filesystem::path& path,
-                           int max_dim,
-                           int& out_w,
-                           int& out_h,
-                           std::vector<std::uint8_t>& out_rgba) {
+static bool load_thumb(const std::filesystem::path& path,
+                       int max_dim,
+                       int& out_w,
+                       int& out_h,
+                       std::vector<std::uint8_t>& out_rgba) {
     out_w = out_h = 0;
     out_rgba.clear();
     std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -528,7 +630,9 @@ bool load_image_rgba_thumb(const std::filesystem::path& path,
     if (!in.read(reinterpret_cast<char*>(raw.data()), sz)) return false;
 
     int w = 0, h = 0, ch = 0;
-    unsigned char* pixels = stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4);
+    const Pixels hold(raw.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ? nullptr
+                          : stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4));
+    unsigned char* pixels = hold.get();
     if (!pixels || w <= 0 || h <= 0) return false;
 
     int tw = w, th = h;
@@ -538,19 +642,30 @@ bool load_image_rgba_thumb(const std::filesystem::path& path,
         th = std::max(1, static_cast<int>(std::round(h * sc)));
     }
     if (tw != w || th != h) {
-        out_rgba = resize_bilinear_rgba(pixels, w, h, tw, th);
+        out_rgba = resize_rgba(pixels, w, h, tw, th);
     } else {
         out_rgba.assign(pixels, pixels + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
     }
     out_w = tw;
     out_h = th;
-    stbi_image_free(pixels);
     return true;
 }
 
-ConvertItemResult convert_image(const std::filesystem::path& src,
-                                const std::filesystem::path& out_dir,
-                                const ConvertOptions& opts) {
+bool load_image_rgba_thumb(const std::filesystem::path& path,
+                           int max_dim,
+                           int& out_w,
+                           int& out_h,
+                           std::vector<std::uint8_t>& out_rgba) {
+    try {
+        return load_thumb(path, max_dim, out_w, out_h, out_rgba);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+static ConvertItemResult convert_one(const std::filesystem::path& src,
+                                     const std::filesystem::path& out_dir,
+                                     const ConvertOptions& opts) {
     ConvertItemResult res{};
     res.src = src;
 
@@ -602,11 +717,14 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
     if (!raw.empty()) in.read(reinterpret_cast<char*>(raw.data()), raw_sz);
 
     int w = 0, h = 0, ch = 0;
-    unsigned char* pixels = stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4);
+    const Pixels hold(raw.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ? nullptr
+                          : stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4));
+    unsigned char* pixels = hold.get();
     if (pixels == nullptr || w <= 0 || h <= 0) {
         res.error = "Unsupported or corrupted image file.";
         return res;
     }
+    if (opts.format != OutputFormat::Png) put_on_white(pixels, w, h);
 
     std::vector<std::uint8_t> oriented;
     const std::uint8_t* work_rgba = pixels;
@@ -626,10 +744,11 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
 
     int ow = work_w, oh = work_h;
     compute_target_dimensions(work_w, work_h, opts, ow, oh);
+    if (!size_is_possible(ow, oh, opts.format, &res.error)) return res;
 
     std::vector<std::uint8_t> final_buf;
     if (ow != work_w || oh != work_h) {
-        final_buf = resize_bilinear_rgba(work_rgba, work_w, work_h, ow, oh);
+        final_buf = resize_rgba(work_rgba, work_w, work_h, ow, oh);
     } else if (opts.add_field_stamp || opts.rotate != RotateMode::None || opts.flip_h || opts.flip_v ||
                opts.grayscale || opts.brightness != 0 || opts.contrast != 0) {
         final_buf.assign(work_rgba, work_rgba + static_cast<std::size_t>(ow) * static_cast<std::size_t>(oh) * 4u);
@@ -659,7 +778,6 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
     bool should_skip = false;
     res.dst = resolve_output_path(src, out_dir, opts, out_stem, output_format_ext(opts.format), should_skip);
     if (should_skip) {
-        stbi_image_free(pixels);
         res.out_w = ow;
         res.out_h = oh;
         res.ok = true;
@@ -709,7 +827,7 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
                 if (cur_w <= 64 || cur_h <= 64 || ds == 3) break;
                 const int nw = std::max(1, static_cast<int>(std::round(cur_w * 0.75f)));
                 const int nh = std::max(1, static_cast<int>(std::round(cur_h * 0.75f)));
-                scaled_buf = resize_bilinear_rgba(cur_rgba, cur_w, cur_h, nw, nh);
+                scaled_buf = resize_rgba(cur_rgba, cur_w, cur_h, nw, nh);
                 cur_rgba = scaled_buf.data();
                 cur_w = nw;
                 cur_h = nh;
@@ -718,6 +836,7 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
             if (!best_buf.empty()) {
                 ok = hb::write_file_atomic(res.dst, {reinterpret_cast<const char*>(best_buf.data()), best_buf.size()});
                 res.final_jpg_quality = best_q;
+                res.over_target = best_buf.size() > opts.target_max_bytes;
             }
         } else {
             std::string file;
@@ -734,7 +853,6 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
 
     res.out_w = ow;
     res.out_h = oh;
-    stbi_image_free(pixels);
     if (!ok) {
         res.error = "Failed writing output image.";
         return res;
@@ -751,8 +869,22 @@ ConvertItemResult convert_image(const std::filesystem::path& src,
     return res;
 }
 
+ConvertItemResult convert_image(const std::filesystem::path& src,
+                                const std::filesystem::path& out_dir,
+                                const ConvertOptions& opts) {
+    try {
+        return convert_one(src, out_dir, opts);
+    } catch (const std::bad_alloc&) { // one huge picture must not end the whole batch
+        ConvertItemResult res{};
+        res.src = src;
+        res.error = "Not enough memory for a picture this large.";
+        return res;
+    }
+}
+
 static bool prepare_oriented_rgba(const std::filesystem::path& src,
                                   const ConvertOptions& opts,
+                                  OutputFormat format,
                                   int& ow,
                                   int& oh,
                                   std::vector<std::uint8_t>& out_rgba) {
@@ -766,8 +898,11 @@ static bool prepare_oriented_rgba(const std::filesystem::path& src,
     if (!in.read(reinterpret_cast<char*>(raw.data()), raw_sz)) return false;
 
     int w = 0, h = 0, ch = 0;
-    unsigned char* pixels = stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4);
+    const Pixels hold(raw.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ? nullptr
+                          : stbi_load_from_memory(raw.data(), static_cast<int>(raw.size()), &w, &h, &ch, 4));
+    unsigned char* pixels = hold.get();
     if (!pixels || w <= 0 || h <= 0) return false;
+    if (format != OutputFormat::Png) put_on_white(pixels, w, h);
 
     std::vector<std::uint8_t> oriented;
     const std::uint8_t* work = pixels;
@@ -781,8 +916,9 @@ static bool prepare_oriented_rgba(const std::filesystem::path& src,
 
     ow = ww; oh = wh;
     compute_target_dimensions(ww, wh, opts, ow, oh);
+    if (!size_is_possible(ow, oh, format, nullptr)) return false;
     if (ow != ww || oh != wh) {
-        out_rgba = resize_bilinear_rgba(work, ww, wh, ow, oh);
+        out_rgba = resize_rgba(work, ww, wh, ow, oh);
     } else {
         out_rgba.assign(work, work + static_cast<std::size_t>(ww) * static_cast<std::size_t>(wh) * 4u);
     }
@@ -803,20 +939,19 @@ static bool prepare_oriented_rgba(const std::filesystem::path& src,
         }
         stamp_text_bottom_right_rgba(out_rgba.data(), ow, oh, label);
     }
-    stbi_image_free(pixels);
     return true;
 }
 
-bool estimate_converted_image(const std::filesystem::path& src,
-                              const ConvertOptions& opts,
-                              int max_thumb_dim,
-                              std::uint64_t& out_bytes_before,
-                              std::uint64_t& out_bytes_after,
-                              int& out_w,
-                              int& out_h,
-                              int& thumb_w,
-                              int& thumb_h,
-                              std::vector<std::uint8_t>& thumb_rgba) {
+static bool estimate(const std::filesystem::path& src,
+                     const ConvertOptions& opts,
+                     int max_thumb_dim,
+                     std::uint64_t& out_bytes_before,
+                     std::uint64_t& out_bytes_after,
+                     int& out_w,
+                     int& out_h,
+                     int& thumb_w,
+                     int& thumb_h,
+                     std::vector<std::uint8_t>& thumb_rgba) {
     out_bytes_before = out_bytes_after = 0;
     out_w = out_h = thumb_w = thumb_h = 0;
     thumb_rgba.clear();
@@ -825,7 +960,7 @@ bool estimate_converted_image(const std::filesystem::path& src,
     if (ec) return false;
 
     std::vector<std::uint8_t> work;
-    if (!prepare_oriented_rgba(src, opts, out_w, out_h, work)) return false;
+    if (!prepare_oriented_rgba(src, opts, opts.format, out_w, out_h, work)) return false;
 
     std::vector<std::uint8_t> encoded;
     if (opts.format == OutputFormat::Jpg) {
@@ -851,7 +986,7 @@ bool estimate_converted_image(const std::filesystem::path& src,
             thumb_w = std::max(1, static_cast<int>(std::round(dw * sc)));
             thumb_h = std::max(1, static_cast<int>(std::round(dh * sc)));
             thumb_rgba = (thumb_w != dw || thumb_h != dh)
-                             ? resize_bilinear_rgba(dec, dw, dh, thumb_w, thumb_h)
+                             ? resize_rgba(dec, dw, dh, thumb_w, thumb_h)
                              : std::vector<std::uint8_t>(dec, dec + static_cast<std::size_t>(dw) * dh * 4u);
             stbi_image_free(dec);
             return true;
@@ -870,15 +1005,34 @@ bool estimate_converted_image(const std::filesystem::path& src,
     thumb_w = std::max(1, static_cast<int>(std::round(out_w * sc)));
     thumb_h = std::max(1, static_cast<int>(std::round(out_h * sc)));
     thumb_rgba = (thumb_w != out_w || thumb_h != out_h)
-                     ? resize_bilinear_rgba(work.data(), out_w, out_h, thumb_w, thumb_h)
+                     ? resize_rgba(work.data(), out_w, out_h, thumb_w, thumb_h)
                      : work;
     return true;
+}
+
+bool estimate_converted_image(const std::filesystem::path& src,
+                              const ConvertOptions& opts,
+                              int max_thumb_dim,
+                              std::uint64_t& out_bytes_before,
+                              std::uint64_t& out_bytes_after,
+                              int& out_w,
+                              int& out_h,
+                              int& thumb_w,
+                              int& thumb_h,
+                              std::vector<std::uint8_t>& thumb_rgba) {
+    try {
+        return estimate(src, opts, max_thumb_dim, out_bytes_before, out_bytes_after, out_w, out_h, thumb_w, thumb_h, thumb_rgba);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
 }
 
 bool combine_images_to_pdf(const std::vector<std::filesystem::path>& images,
                            const ConvertOptions& opts,
                            const std::filesystem::path& out_pdf,
-                           std::string* error_out) {
+                           std::string* error_out,
+                           std::vector<std::filesystem::path>* left_out,
+                           const std::atomic<bool>* cancel) try {
     if (images.empty()) {
         if (error_out) *error_out = "No images provided.";
         return false;
@@ -893,11 +1047,17 @@ bool combine_images_to_pdf(const std::vector<std::filesystem::path>& images,
     pages.reserve(images.size());
     const int q = std::clamp(opts.jpg_quality, 30, 95);
     for (const auto& img_path : images) {
+        if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+            if (error_out) *error_out = "Cancelled.";
+            return false;
+        }
         std::vector<std::uint8_t> rgba;
         int pw = 0, ph = 0;
-        if (!prepare_oriented_rgba(img_path, opts, pw, ph, rgba)) continue;
         std::vector<std::uint8_t> jpg;
-        if (!encode_jpg_mem(rgba.data(), pw, ph, q, jpg)) continue;
+        if (!prepare_oriented_rgba(img_path, opts, OutputFormat::Jpg, pw, ph, rgba) || !encode_jpg_mem(rgba.data(), pw, ph, q, jpg)) {
+            if (left_out != nullptr) left_out->push_back(img_path);
+            continue;
+        }
         pages.push_back(PdfPageImg{pw, ph, std::move(jpg)});
     }
     if (pages.empty()) {
@@ -982,6 +1142,9 @@ bool combine_images_to_pdf(const std::vector<std::filesystem::path>& images,
     write_str("trailer\n<< /Size " + std::to_string(offsets.size()) + " /Root 1 0 R >>\nstartxref\n" +
               std::to_string(xref_pos) + "\n%%EOF\n");
     return static_cast<bool>(out) && hb::write_file_atomic(out_pdf, out.view(), error_out);
+} catch (const std::bad_alloc&) {
+    if (error_out) *error_out = "Not enough memory for these pictures.";
+    return false;
 }
 
 } // namespace hb::convert

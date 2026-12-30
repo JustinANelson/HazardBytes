@@ -1,6 +1,7 @@
 #include "hb/convert/converter.hpp"
 #include "hb/image_io.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -237,6 +238,93 @@ int main() {
         CHECK(hb::write_rgba_png(uni, 16, 16, red.data()));
         const auto u = hb::convert::convert_image(uni, {}, {});
         CHECK(u.ok && u.dst.filename() == L"Pl\u00e4ne \u65e5\u672c_hb.jpg" && std::filesystem::exists(u.dst, ec));
+    }
+
+    // Transparent areas become white, not black, in formats without transparency
+    {
+        const auto dir = tmp / "round3";
+        std::filesystem::create_directories(dir, ec);
+        std::vector<std::uint8_t> clear(200 * 100 * 4, 0);
+        for (int i = 0; i < 200 * 50; ++i) { clear[i * 4 + 2] = 200; clear[i * 4 + 3] = 255; } // upper half solid blue
+        CHECK(hb::write_rgba_png(dir / "logo.png", 200, 100, clear.data()));
+        for (const auto f : {hb::convert::OutputFormat::Jpg, hb::convert::OutputFormat::Bmp}) {
+            hb::convert::ConvertOptions o{};
+            o.format = f;
+            o.max_dimension = 100;
+            const auto r = hb::convert::convert_image(dir / "logo.png", dir, o);
+            int w = 0, h = 0;
+            std::vector<std::uint8_t> px;
+            CHECK(r.ok && hb::convert::load_image_rgba_thumb(r.dst, 0, w, h, px) && w == 100 && h == 50);
+            const auto* low = &px[(45 * 100 + 50) * 4];
+            const auto* high = &px[(5 * 100 + 50) * 4];
+            CHECK(low[0] > 245 && low[1] > 245 && low[2] > 245);
+            CHECK(high[0] < 15 && high[2] > 185);
+        }
+        // PNG keeps it, and the hidden black does not darken the edge
+        hb::convert::ConvertOptions png{};
+        png.format = hb::convert::OutputFormat::Png;
+        png.max_dimension = 66;
+        const auto kept = hb::convert::convert_image(dir / "logo.png", dir, png);
+        int w = 0, h = 0;
+        std::vector<std::uint8_t> px;
+        CHECK(kept.ok && hb::convert::load_image_rgba_thumb(kept.dst, 0, w, h, px) && px.back() == 0);
+        for (std::size_t i = 0; i < px.size(); i += 4) CHECK(px[i + 3] == 0 || px[i + 2] >= 198);
+
+        // Thin lines survive shrinking a lot
+        std::vector<std::uint8_t> sheet(1200 * 1200 * 4, 255);
+        for (int y = 0; y < 1200; ++y) for (int c = 0; c < 3; ++c) sheet[(static_cast<std::size_t>(y) * 1200 + 602) * 4 + c] = 0;
+        CHECK(hb::write_rgba_png(dir / "sheet.png", 1200, 1200, sheet.data()));
+        png.max_dimension = 150;
+        const auto thin = hb::convert::convert_image(dir / "sheet.png", dir, png);
+        CHECK(thin.ok && hb::convert::load_image_rgba_thumb(thin.dst, 0, w, h, px) && w == 150);
+        int darkest = 255;
+        for (int x = 0; x < w; ++x) darkest = std::min<int>(darkest, px[(static_cast<std::size_t>(70) * w + x) * 4]);
+        CHECK(darkest < 240);
+
+        // A result too large for the format is refused instead of ending the program
+        hb::convert::ConvertOptions huge{};
+        huge.resize_mode = hb::convert::ResizeMode::ExactStretch;
+        huge.no_upscale = false;
+        huge.box_width = huge.box_height = 60000;
+        const auto big = hb::convert::convert_image(dir / "logo.png", dir, huge);
+        CHECK(!big.ok && big.error.find("too large") != std::string::npos);
+
+        // "Skip" does not drop the second of two pictures with the same name
+        const std::vector<std::uint8_t> red(16 * 16 * 4, 200);
+        std::filesystem::create_directories(dir / "in", ec);
+        CHECK(hb::write_rgba_png(dir / "in" / "p.png", 16, 16, red.data()));
+        hb::convert::ConvertOptions bmp{};
+        bmp.format = hb::convert::OutputFormat::Bmp;
+        bmp.name_template = "{name}";
+        CHECK(hb::convert::convert_image(dir / "in" / "p.png", {}, bmp).ok);
+        hb::convert::ConvertOptions skip{};
+        skip.conflict_action = hb::convert::ConflictAction::Skip;
+        for (int run = 0; run < 2; ++run) {
+            skip.taken = std::make_shared<hb::convert::OutputNames>();
+            skip.taken->claim(dir / "in" / "p.png");
+            skip.taken->claim(dir / "in" / "p.bmp");
+            const auto one = hb::convert::convert_image(dir / "in" / "p.png", {}, skip);
+            const auto two = hb::convert::convert_image(dir / "in" / "p.bmp", {}, skip);
+            CHECK(one.ok && two.ok);
+            CHECK(one.skipped == (run == 1) && two.skipped == (run == 1)); // the second time both are there already
+            if (run == 0) CHECK(two.dst.filename() == "p_hb (1).jpg");
+        }
+        hb::convert::OutputNames names;
+        CHECK(names.claim(dir / L"\u00c9t\u00e9.jpg") && !names.claim(dir / L"\u00e9t\u00c9.JPG"));
+
+        // Characters Windows does not allow in names
+        hb::convert::ConvertOptions odd{};
+        odd.rename_find = "logo";
+        odd.rename_replace = "A/B:1";
+        const auto named = hb::convert::convert_image(dir / "logo.png", dir, odd);
+        CHECK(named.ok && named.dst.filename() == "A_B_1_hb.jpg" && std::filesystem::exists(named.dst, ec));
+
+        // Pictures missing from a PDF are reported
+        { std::ofstream(dir / "bad.jpg", std::ios::binary) << "not a picture"; }
+        std::vector<std::filesystem::path> left;
+        std::string why;
+        CHECK(hb::convert::combine_images_to_pdf({dir / "logo.png", dir / "bad.jpg"}, {}, dir / "all.pdf", &why, &left));
+        CHECK(left.size() == 1 && left[0].filename() == "bad.jpg");
     }
 
     std::filesystem::remove_all(tmp, ec);

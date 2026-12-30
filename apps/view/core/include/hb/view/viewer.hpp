@@ -1,6 +1,6 @@
 #pragma once
 
-#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -27,6 +27,8 @@ struct DecodedImage {
 };
 
 DecodedImage load_image_rgba(const std::filesystem::path& path, bool auto_orient = true);
+// A smaller version whose sides fit into max_side, for graphics cards. Empty if it already fits.
+DecodedImage shrink_to_side(const DecodedImage& img, int max_side);
 std::vector<std::filesystem::path> list_sibling_images(const std::filesystem::path& path_or_dir);
 
 void rotate_image_90(DecodedImage& img, bool cw);
@@ -34,7 +36,7 @@ void flip_image(DecodedImage& img, bool horizontal);
 bool save_image_png(const DecodedImage& img, const std::filesystem::path& out_path);
 bool copy_image_to_clipboard(const DecodedImage& img);
 
-// Cancellable single-slot background prefetcher for zero-lag arrow-key browsing.
+// Single-slot background prefetcher for zero-lag arrow-key browsing. A new request never waits for the last one.
 class ImagePrefetcher {
 public:
     ImagePrefetcher() = default;
@@ -44,12 +46,18 @@ public:
     ImagePrefetcher& operator=(const ImagePrefetcher&) = delete;
 
     void request(const std::filesystem::path& path);
+    // Waits if this very picture is being decoded right now, which is quicker than starting again.
     bool take_if_ready(const std::filesystem::path& path, DecodedImage& out_img);
     void cancel();
 
 private:
-    std::atomic<bool> stop_{false};
+    void run();
+
     std::mutex mutex_;
+    std::condition_variable changed_;
+    bool stop_ = false;
+    std::filesystem::path wanted_;
+    std::filesystem::path busy_;
     std::filesystem::path cached_path_;
     DecodedImage cached_img_;
     bool has_cached_ = false;

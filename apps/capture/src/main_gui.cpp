@@ -309,12 +309,14 @@ int main(int argc, char** argv) {
                 redo_stack.push_back(annots);
                 annots = std::move(undo_stack.back());
                 undo_stack.pop_back();
+                unsaved = true;
                 tex_dirty = true;
             }
             if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y) && !redo_stack.empty()) {
                 undo_stack.push_back(annots);
                 annots = std::move(redo_stack.back());
                 redo_stack.pop_back();
+                unsaved = true;
                 tex_dirty = true;
             }
             if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C) && !base_img.empty()) {
@@ -434,6 +436,7 @@ int main(int argc, char** argv) {
             redo_stack.push_back(annots);
             annots = std::move(undo_stack.back());
             undo_stack.pop_back();
+            unsaved = true;
             tex_dirty = true;
         }
         ImGui::EndDisabled();
@@ -443,6 +446,7 @@ int main(int argc, char** argv) {
             undo_stack.push_back(annots);
             annots = std::move(redo_stack.back());
             redo_stack.pop_back();
+            unsaved = true;
             tex_dirty = true;
         }
         ImGui::EndDisabled();
@@ -534,6 +538,7 @@ int main(int argc, char** argv) {
                         // The marks stay where they were on the picture. Dropping them would uncover whatever
                         // was blurred or pixelated.
                         hb::capture::move_annotations(annots, -std::floor(rx0), -std::floor(ry0));
+                        unsaved = true;
                         undo_stack.clear(); redo_stack.clear();
                         tex_dirty = true; fit_pending = true; tool = CapTool::Arrow;
                         toast = "Cropped to " + std::to_string(base_img.width) + "x" + std::to_string(base_img.height);

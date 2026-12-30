@@ -1,9 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <set>
+#include <map>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -40,11 +41,12 @@ enum class RotateMode : int {
 // File names a batch may not write to: its own source pictures and what it has written so far.
 class OutputNames {
 public:
-    bool claim(const std::filesystem::path& p); // false if the name is already taken
+    bool claim(const std::filesystem::path& p, bool is_result = false); // false if the name is already taken
+    bool is_result(const std::filesystem::path& p);
 
 private:
     std::mutex mutex_;
-    std::set<std::wstring> names_;
+    std::map<std::wstring, bool> names_; // true for results
 };
 
 struct ConvertOptions {
@@ -98,6 +100,7 @@ struct ConvertItemResult {
     bool ok = false;
     bool skipped = false;
     std::string error;
+    bool over_target = false; // could not be made as small as target_max_bytes
 };
 
 const char* output_format_ext(OutputFormat fmt);
@@ -151,6 +154,8 @@ bool estimate_converted_image(const std::filesystem::path& src,
 bool combine_images_to_pdf(const std::vector<std::filesystem::path>& images,
                            const ConvertOptions& opts,
                            const std::filesystem::path& out_pdf,
-                           std::string* error_out = nullptr);
+                           std::string* error_out = nullptr,
+                           std::vector<std::filesystem::path>* left_out = nullptr, // could not be read
+                           const std::atomic<bool>* cancel = nullptr);
 
 } // namespace hb::convert

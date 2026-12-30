@@ -9,6 +9,8 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <new>
 #include <string_view>
 
 #ifdef _WIN32
@@ -157,7 +159,7 @@ bool natural_less(std::string_view a, std::string_view b) {
 
 } // namespace
 
-DecodedImage load_image_rgba(const std::filesystem::path& path, bool auto_orient) {
+static DecodedImage decode_file(const std::filesystem::path& path, bool auto_orient) {
     DecodedImage out{};
     out.info.path = path;
     out.info.format_name = format_name_from_ext(hb::path_utf8(path.extension()));
@@ -169,7 +171,7 @@ DecodedImage load_image_rgba(const std::filesystem::path& path, bool auto_orient
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) return out;
     const std::streamsize sz = in.tellg();
-    if (sz <= 0) return out;
+    if (sz <= 0 || sz > std::numeric_limits<int>::max()) return out; // the decoder counts in int
     in.seekg(0, std::ios::beg);
     std::vector<unsigned char> raw(static_cast<std::size_t>(sz));
     if (!in.read(reinterpret_cast<char*>(raw.data()), sz)) return out;
@@ -190,6 +192,40 @@ DecodedImage load_image_rgba(const std::filesystem::path& path, bool auto_orient
     return out;
 }
 
+DecodedImage load_image_rgba(const std::filesystem::path& path, bool auto_orient) {
+    try {
+        return decode_file(path, auto_orient);
+    } catch (const std::bad_alloc&) { // too big for this computer; also reached from a background thread
+        return {};
+    }
+}
+
+DecodedImage shrink_to_side(const DecodedImage& img, int max_side) {
+    DecodedImage out{};
+    const int w = img.info.width, h = img.info.height;
+    if (img.empty() || max_side <= 0 || std::max(w, h) <= max_side) return out;
+    const int f = (std::max(w, h) + max_side - 1) / max_side;
+    out.info = img.info;
+    out.info.width = std::max(1, w / f);
+    out.info.height = std::max(1, h / f);
+    out.rgba.resize(static_cast<std::size_t>(out.info.width) * out.info.height * 4u);
+    const unsigned count = static_cast<unsigned>(std::min(f, w)) * static_cast<unsigned>(std::min(f, h));
+    for (int y = 0; y < out.info.height; ++y) {
+        for (int x = 0; x < out.info.width; ++x) {
+            unsigned long long sum[4]{};
+            for (int sy = y * f; sy < std::min(h, y * f + f); ++sy) {
+                const std::uint8_t* p = img.rgba.data() + (static_cast<std::size_t>(sy) * w + static_cast<std::size_t>(x) * f) * 4u;
+                for (int sx = x * f; sx < std::min(w, x * f + f); ++sx, p += 4) {
+                    for (int c = 0; c < 4; ++c) sum[c] += p[c];
+                }
+            }
+            std::uint8_t* d = out.rgba.data() + (static_cast<std::size_t>(y) * out.info.width + x) * 4u;
+            for (int c = 0; c < 4; ++c) d[c] = static_cast<std::uint8_t>(std::min<unsigned long long>(255, sum[c] / count));
+        }
+    }
+    return out;
+}
+
 std::vector<std::filesystem::path> list_sibling_images(const std::filesystem::path& path_or_dir) {
     std::vector<std::filesystem::path> out;
     std::error_code ec;
@@ -197,11 +233,11 @@ std::vector<std::filesystem::path> list_sibling_images(const std::filesystem::pa
                                           ? path_or_dir
                                           : path_or_dir.parent_path();
     if (dir.empty() || !std::filesystem::is_directory(dir, ec)) return out;
-    for (const auto& entry : std::filesystem::directory_iterator(
-             dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
-        if (ec) { ec.clear(); continue; }
-        if (entry.is_regular_file(ec) && !ec && is_supported_image_ext(hb::path_utf8(entry.path().extension()))) {
-            out.push_back(entry.path());
+    std::filesystem::directory_iterator it(dir, std::filesystem::directory_options::skip_permission_denied, ec);
+    for (const std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec)) { // ++ would throw if the drive goes away
+        std::error_code file_ec;
+        if (it->is_regular_file(file_ec) && !file_ec && is_supported_image_ext(hb::path_utf8(it->path().extension()))) {
+            out.push_back(it->path());
         }
     }
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
@@ -264,30 +300,52 @@ ImagePrefetcher::~ImagePrefetcher() {
 }
 
 void ImagePrefetcher::cancel() {
-    stop_.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+        wanted_.clear();
+    }
+    changed_.notify_all();
     if (worker_.joinable()) worker_.join();
+    stop_ = false;
 }
 
 void ImagePrefetcher::request(const std::filesystem::path& path) {
     if (path.empty()) return;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (has_cached_ && cached_path_ == path) return;
+        const bool under_way = busy_ == path || (has_cached_ && cached_path_ == path);
+        wanted_ = under_way ? std::filesystem::path{} : path;
+        if (under_way) return;
     }
-    cancel();
-    stop_.store(false, std::memory_order_relaxed);
-    worker_ = std::thread([this, path]() {
+    if (!worker_.joinable()) worker_ = std::thread([this] { run(); });
+    changed_.notify_all();
+}
+
+void ImagePrefetcher::run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+        changed_.wait(lock, [this] { return stop_ || !wanted_.empty(); });
+        if (stop_) return;
+        busy_ = std::move(wanted_);
+        wanted_.clear();
+        const auto path = busy_;
+        lock.unlock();
         DecodedImage img = load_image_rgba(path, true);
-        if (stop_.load(std::memory_order_relaxed) || img.empty()) return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        cached_path_ = path;
-        cached_img_ = std::move(img);
-        has_cached_ = true;
-    });
+        lock.lock();
+        busy_.clear();
+        if (!img.empty()) {
+            cached_path_ = path;
+            cached_img_ = std::move(img);
+            has_cached_ = true;
+        }
+        changed_.notify_all();
+    }
 }
 
 bool ImagePrefetcher::take_if_ready(const std::filesystem::path& path, DecodedImage& out_img) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    changed_.wait(lock, [&] { return busy_ != path; });
     if (!has_cached_ || cached_path_ != path) return false;
     out_img = std::move(cached_img_);
     cached_path_.clear();

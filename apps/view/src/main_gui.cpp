@@ -53,9 +53,12 @@ void SDLCALL on_open_picked(void* userdata, const char* const* filelist, int /*f
 
 SDL_Texture* upload_texture(SDL_Renderer* renderer, const hb::view::DecodedImage& img) {
     if (img.empty()) return nullptr;
+    const auto side = SDL_GetNumberProperty(SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 0);
+    const auto small = hb::view::shrink_to_side(img, side > 0 ? static_cast<int>(side) : 16384);
+    const auto& shown = small.empty() ? img : small;
     SDL_Texture* tx = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888,
-                                        SDL_TEXTUREACCESS_STATIC, img.info.width, img.info.height);
-    if (tx) SDL_UpdateTexture(tx, nullptr, img.rgba.data(), img.info.width * 4);
+                                        SDL_TEXTUREACCESS_STATIC, shown.info.width, shown.info.height);
+    if (tx) SDL_UpdateTexture(tx, nullptr, shown.rgba.data(), shown.info.width * 4);
     return tx;
 }
 
@@ -196,7 +199,10 @@ int main(int argc, char** argv) {
         });
     };
 
-    auto load_path = [&](const std::filesystem::path& p, bool rescan_dir) {
+    auto load_path = [&](const std::filesystem::path& given, bool rescan_dir) {
+        std::error_code abs_ec;
+        const auto full = std::filesystem::absolute(given, abs_ec); // its folder is needed for Prev and Next
+        const auto p = abs_ec ? given : full;
         hb::view::DecodedImage loaded;
         if (!prefetcher.take_if_ready(p, loaded)) {
             loaded = hb::view::load_image_rgba(p, true);
@@ -213,6 +219,10 @@ int main(int argc, char** argv) {
             prefetcher.request(siblings[static_cast<std::size_t>(cur_idx + 1)]);
         }
         toast = hb::path_utf8(p.filename());
+        if (!cur_tex) toast += ": not enough graphics memory to show it.";
+        else if (float tw = 0, th = 0; SDL_GetTextureSize(cur_tex, &tw, &th) && static_cast<int>(tw) < cur_img.info.width) {
+            toast += " - larger than the graphics card can show, so fine detail is reduced.";
+        }
         return true;
     };
 
@@ -410,7 +420,9 @@ int main(int argc, char** argv) {
 
         ImGui::BeginChild("ViewCanvas", ImVec2(view_w, body_h), true,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        if (cur_img.empty() || !cur_tex) {
+        if (!cur_img.empty() && !cur_tex) {
+            ImGui::TextDisabled("There is not enough graphics memory to show this picture.");
+        } else if (cur_img.empty()) {
             ImGui::TextDisabled("Click 'Open...' or drag & drop any JPG / PNG / BMP / GIF / TGA / PSD / HDR image here.");
         } else {
             const ImVec2 avail = ImGui::GetContentRegionAvail();

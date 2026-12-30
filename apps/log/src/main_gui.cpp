@@ -10,17 +10,22 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include "imgui.h"
+#include "imgui_internal.h" // ScrollbarEx
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
+#include <new>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -35,6 +40,8 @@ constexpr hb::ui::ShortcutEntry kLogShortcuts[] = {
     {"Ctrl+F", "Focus filter box"},
     {"Ctrl+G", "Focus jump-to-line box"},
     {"T",      "Toggle live Tail"},
+    {"PgUp / PgDn", "Scroll one page"},
+    {"Home / End",  "First / last line"},
 };
 
 ImVec4 rgba_to_vec4(std::uint32_t c) {
@@ -97,7 +104,17 @@ struct LogApp {
     bool portable = false;
     bool dark_theme = true;
     bool show_shortcuts = false;
-    hb::log::LogFile file;
+    std::unique_ptr<hb::log::LogFile> file = std::make_unique<hb::log::LogFile>();
+
+    // Going through a big file takes a while, so it happens in the background; the old file stays until then.
+    std::unique_ptr<hb::log::LogFile> next_file;
+    std::filesystem::path opening;
+    std::string open_error;
+    std::uint64_t opening_size = 0;
+    std::atomic<std::uint64_t> open_progress{0};
+    std::atomic<bool> open_cancel{false};
+    std::atomic<bool> open_done{false};
+    std::thread open_thread;
     std::vector<hb::log::HighlightRule> rules = hb::log::default_highlight_rules();
 
     bool tail_enabled = false;
@@ -114,9 +131,14 @@ struct LogApp {
     std::atomic<bool> filter_cancel{false};
     std::thread filter_thread;
     std::mutex filter_mutex;
-    std::vector<std::size_t> filtered_indices;
+    std::shared_ptr<const std::vector<std::size_t>> filtered = std::make_shared<std::vector<std::size_t>>();
     std::string filter_error;
     bool filter_active = false;
+    bool filter_from_start = false;
+    std::string filter_query; // what is applied, which may differ from what is in the text box
+    bool filter_query_case = false;
+    bool filter_query_regex = false;
+    std::size_t filter_upto = 0; // lines covered so far
 
     std::set<std::size_t> bookmarks;
     std::size_t selected_line = 0;
@@ -126,7 +148,12 @@ struct LogApp {
     bool selected_is_json = false;
 
     char jump_buf[32]{};
-    int pending_jump_row = -1;
+    std::optional<std::size_t> pending_jump_line;
+
+    // The list scrolls by lines: in pixels, positions become too coarse after a few hundred thousand lines.
+    ImS64 top_row = 0;
+    float row_height = 31.0f; // measured while drawing
+    float wheel_rest = 0.0f;
     bool focus_filter = false;
     bool focus_jump = false;
 
@@ -145,18 +172,58 @@ struct LogApp {
         filter_running.store(false);
     }
 
+    void stop_opening() {
+        open_cancel.store(true);
+        if (open_thread.joinable()) open_thread.join();
+        next_file.reset();
+        open_done.store(false);
+    }
+
     void open_file(const std::filesystem::path& path) {
-        join_filter();
-        std::string err;
-        if (!file.open(path, &err)) {
-            show_toast(err.empty() ? "Failed to open file." : err);
+        stop_opening();
+        std::error_code ec;
+        opening = path;
+        opening_size = std::filesystem::file_size(path, ec);
+        if (ec) opening_size = 0;
+        open_error.clear();
+        open_progress.store(0);
+        open_cancel.store(false);
+        next_file = std::make_unique<hb::log::LogFile>();
+        open_thread = std::thread([this, path]() {
+            try {
+                if (!next_file->open(path, &open_error, &open_cancel, &open_progress)) {
+                    next_file->close();
+                    if (open_error.empty()) open_error = "Failed to open file.";
+                }
+            } catch (const std::bad_alloc&) {
+                next_file->close();
+                open_error = "Not enough memory to open this file.";
+            }
+            open_done.store(true);
+            SDL_Event ev{};
+            ev.type = wake_event;
+            SDL_PushEvent(&ev);
+        });
+    }
+
+    // Shows the file once it has been gone through.
+    void finish_opening() {
+        if (open_thread.joinable()) open_thread.join();
+        open_done.store(false);
+        auto opened = std::move(next_file);
+        if (!opened || !opened->is_open()) {
+            show_toast(open_error, 8.0);
             return;
         }
+        join_filter();
+        file = std::move(opened);
         bookmarks.clear();
-        filtered_indices.clear();
+        filtered = std::make_shared<std::vector<std::size_t>>();
         filter_active = false;
         filter_error.clear();
         has_selection = false;
+        pending_jump_line.reset();
+        top_row = 0;
         selected_raw.clear();
         selected_json.clear();
         selected_is_json = false;
@@ -166,31 +233,47 @@ struct LogApp {
     void select_line(std::size_t line_idx) {
         selected_line = line_idx;
         has_selection = true;
-        selected_raw = file.read_line(line_idx);
+        selected_raw = file->read_line(line_idx);
         selected_is_json = hb::log::try_pretty_print_json(selected_raw, selected_json);
     }
 
     void apply_filter() {
         join_filter();
         filter_error.clear();
-        if (!file.is_open() || filter_buf[0] == '\0') {
-            filter_active = false;
-            std::lock_guard<std::mutex> lock(filter_mutex);
-            filtered_indices.clear();
-            return;
-        }
-        const std::string q = filter_buf;
-        const bool cs = filter_case;
-        const bool rx = filter_regex;
+        filtered = std::make_shared<std::vector<std::size_t>>();
+        filter_query = filter_buf;
+        filter_query_case = filter_case;
+        filter_query_regex = filter_regex;
+        filter_active = file->is_open() && !filter_query.empty();
+        if (filter_active) run_filter(0);
+    }
+
+    // The tail brought new lines, or the file was started over.
+    void continue_filter(bool from_start) {
+        if (filter_active) run_filter(from_start || filter_upto == 0 ? 0 : filter_upto - 1); // the last line may have grown
+    }
+
+    void run_filter(std::size_t from) {
+        join_filter();
         filter_cancel.store(false);
         filter_running.store(true);
-        filter_active = true;
-        filter_thread = std::thread([this, q, cs, rx]() {
+        filter_from_start = from == 0;
+        filter_upto = file->line_count();
+        filter_thread = std::thread([this, from, q = filter_query, cs = filter_query_case, rx = filter_query_regex]() {
             std::string err;
-            auto res = hb::log::filter_lines(file, q, cs, rx, &filter_cancel, &err);
+            auto found = hb::log::filter_lines(*file, q, cs, rx, &filter_cancel, &err, from);
             {
                 std::lock_guard<std::mutex> lock(filter_mutex);
-                filtered_indices = std::move(res);
+                auto all = std::make_shared<std::vector<std::size_t>>();
+                const auto keep = std::lower_bound(filtered->begin(), filtered->end(), from);
+                if (from > 0 && found.empty() && keep == filtered->end()) {
+                    // nothing new
+                } else {
+                    all->reserve(static_cast<std::size_t>(keep - filtered->begin()) + found.size());
+                    all->assign(filtered->begin(), keep);
+                    all->insert(all->end(), found.begin(), found.end());
+                    filtered = std::move(all);
+                }
                 filter_error = std::move(err);
             }
             filter_running.store(false);
@@ -236,17 +319,17 @@ int main(int argc, char** argv) {
     if (demo_verify) {
         const auto demo_path = write_demo_log();
         app.open_file(demo_path);
+        app.finish_opening();
         app.tail_enabled = true;
         app.bookmarks.insert(6);
         app.bookmarks.insert(7);
         app.select_line(6); // JSON telemetry entry
-    } else if (!initial_file.empty()) {
-        app.open_file(std::filesystem::path(initial_file));
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) return 1;
     const auto wake_evt = static_cast<SDL_EventType>(SDL_RegisterEvents(1));
     app.wake_event = wake_evt;
+    if (!demo_verify && !initial_file.empty()) app.open_file(std::filesystem::path(initial_file));
     PendingOpenPick open_pick{.wake_event = wake_evt};
 
     std::string title = std::string("HazardBytes Log v") + hb::kVersion + (app.portable ? " [Portable]" : "");
@@ -277,14 +360,15 @@ int main(int argc, char** argv) {
 
     while (running) {
         const bool f_busy = app.filter_running.load();
+        const bool opening = app.next_file != nullptr;
         const bool has_toast = !app.toast_msg.empty() && ImGui::GetTime() < app.toast_until;
 
         SDL_Event ev;
         const bool got_ev = !screenshot_path.empty()
                                 ? SDL_PollEvent(&ev)
-                                : ((f_busy || idle_frames > 0)
+                                : ((f_busy || opening || idle_frames > 0)
                                        ? SDL_WaitEventTimeout(&ev, 24)
-                                       : ((app.tail_enabled && app.file.is_open()) || has_toast)
+                                       : ((app.tail_enabled && app.file->is_open()) || has_toast)
                                              ? SDL_WaitEventTimeout(&ev, 350)
                                              : SDL_WaitEvent(&ev));
         if (got_ev) {
@@ -330,24 +414,31 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Tail check
-        if (app.tail_enabled && app.file.is_open() && !demo_verify) {
+        if (app.open_done.load()) {
+            app.finish_opening();
+            needs_redraw = true;
+            idle_frames = 3;
+        }
+
+        // Tail check. Not while the filter goes through the lines: this changes the list of lines.
+        if (app.tail_enabled && app.file->is_open() && !demo_verify && !app.filter_running.load()) {
             const auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - app.last_poll).count() >= 400) {
                 app.last_poll = now;
                 bool truncated = false;
-                if (app.file.check_for_updates(truncated)) {
+                if (app.file->check_for_updates(truncated)) {
                     if (truncated) {
                         app.bookmarks.clear();
                         app.show_toast("Log file truncated/rotated - re-indexed.");
                     }
+                    app.continue_filter(truncated);
                     if (app.auto_scroll) app.scroll_to_bottom = true;
                     needs_redraw = true;
                 }
             }
         }
 
-        if (f_busy) needs_redraw = true;
+        if (f_busy || opening) needs_redraw = true;
         if (!needs_redraw && idle_frames <= 0) continue;
         needs_redraw = false;
         if (idle_frames > 0) --idle_frames;
@@ -384,7 +475,7 @@ int main(int argc, char** argv) {
 
         hb::ui::same_line_wrap(68.0f, 6.0f);
         ImGui::Checkbox("Tail", &app.tail_enabled);
-        if (app.tail_enabled && app.file.is_open()) {
+        if (app.tail_enabled && app.file->is_open()) {
             ImGui::SameLine(0.0f, 4.0f);
             hb::ui::draw_badge("TAILING", hb::ui::ok_fg(app.dark_theme), app.dark_theme);
         }
@@ -404,8 +495,8 @@ int main(int argc, char** argv) {
         ImGui::SameLine(0.0f, 4.0f);
         if (ImGui::Button("Go") || jump_enter) {
             const long long target = std::atoll(app.jump_buf);
-            if (target >= 1 && static_cast<std::size_t>(target) <= app.file.line_count()) {
-                app.pending_jump_row = static_cast<int>(target - 1);
+            if (target >= 1 && static_cast<std::size_t>(target) <= app.file->line_count()) {
+                app.pending_jump_line = static_cast<std::size_t>(target - 1);
                 app.select_line(static_cast<std::size_t>(target - 1));
             }
         }
@@ -426,7 +517,7 @@ int main(int argc, char** argv) {
         ImGui::SameLine(0.0f, 6.0f);
         ImGui::Checkbox("Filter Only", &app.filter_only);
         ImGui::SameLine(0.0f, 6.0f);
-        if (ImGui::Button(f_busy ? "Working..." : "Apply") || filt_enter) app.apply_filter();
+        if (ImGui::Button(f_busy && app.filter_from_start ? "Working...###Apply" : "Apply###Apply") || filt_enter) app.apply_filter();
         ImGui::SameLine(0.0f, 4.0f);
         if (ImGui::Button("Clear")) {
             app.filter_buf[0] = '\0';
@@ -440,15 +531,16 @@ int main(int argc, char** argv) {
         }
         ImGui::NewLine();
 
-        if (!app.filter_error.empty()) {
-            ImGui::TextColored(hb::ui::err_fg(app.dark_theme), "%s", app.filter_error.c_str());
-        }
-
         // Determine row list
-        std::vector<std::size_t> filt_copy;
+        std::shared_ptr<const std::vector<std::size_t>> filt;
+        std::string filter_error;
         {
             std::lock_guard<std::mutex> lock(app.filter_mutex);
-            filt_copy = app.filtered_indices;
+            filt = app.filtered;
+            filter_error = app.filter_error;
+        }
+        if (!filter_error.empty()) {
+            ImGui::TextColored(hb::ui::err_fg(app.dark_theme), "%s", filter_error.c_str());
         }
         const bool use_filtered_view = app.filter_only && app.filter_active;
         std::vector<std::size_t> bmark_vec;
@@ -458,43 +550,83 @@ int main(int argc, char** argv) {
         const int total_rows = app.bookmarks_only
                                    ? static_cast<int>(bmark_vec.size())
                                    : (use_filtered_view
-                                          ? static_cast<int>(filt_copy.size())
-                                          : static_cast<int>(app.file.line_count()));
+                                          ? static_cast<int>(filt->size())
+                                          : static_cast<int>(app.file->line_count()));
 
         const float avail_h = std::max(180.0f, ImGui::GetContentRegionAvail().y - status_h);
         const float insp_h = app.has_selection ? (app.selected_is_json ? 186.0f : 96.0f) : 0.0f;
         const float table_h = std::max(120.0f, avail_h - insp_h - (app.has_selection ? 6.0f : 0.0f));
 
-        if (!app.file.is_open()) {
+        if (!app.file->is_open()) {
             ImGui::BeginChild("EmptyLog", ImVec2(0.0f, table_h), true);
             ImGui::TextDisabled("Drop a log file here or click 'Open Log...'. Streams multi-GB files with low RAM and zero locking.");
             ImGui::EndChild();
         } else {
+            const float bar_w = ImGui::GetStyle().ScrollbarSize;
+            const float header_h = ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2.0f;
+            const ImS64 page = std::max<ImS64>(1, static_cast<ImS64>((table_h - header_h) / app.row_height));
+            const ImS64 last_top = std::max<ImS64>(0, static_cast<ImS64>(total_rows) - page);
+            if (app.pending_jump_line) {
+                std::size_t row = *app.pending_jump_line;
+                bool shown = true;
+                if (app.bookmarks_only || use_filtered_view) {
+                    const auto& rows = app.bookmarks_only ? bmark_vec : *filt;
+                    const auto it = std::lower_bound(rows.begin(), rows.end(), row);
+                    shown = it != rows.end() && *it == row;
+                    row = static_cast<std::size_t>(it - rows.begin());
+                }
+                if (!shown) app.show_toast("Line " + std::to_string(*app.pending_jump_line + 1) + " is not among the lines shown now.");
+                app.top_row = static_cast<ImS64>(row) - page / 3;
+                app.pending_jump_line.reset();
+                app.scroll_to_bottom = false;
+            }
+            if (app.scroll_to_bottom) {
+                app.top_row = last_top;
+                app.scroll_to_bottom = false;
+            }
+
+            ImGui::BeginChild("LogRows", ImVec2(0.0f, table_h), ImGuiChildFlags_None,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && io.MouseWheel != 0.0f) {
+                app.wheel_rest -= io.MouseWheel * 3.0f;
+                const float whole = std::trunc(app.wheel_rest);
+                app.top_row += static_cast<ImS64>(whole);
+                app.wheel_rest -= whole;
+            }
+            if (!io.WantTextInput && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+                if (ImGui::IsKeyPressed(ImGuiKey_PageDown)) app.top_row += page;
+                if (ImGui::IsKeyPressed(ImGuiKey_PageUp)) app.top_row -= page;
+                if (ImGui::IsKeyPressed(ImGuiKey_Home)) app.top_row = 0;
+                if (ImGui::IsKeyPressed(ImGuiKey_End)) app.top_row = last_top;
+            }
+            app.top_row = std::clamp<ImS64>(app.top_row, 0, last_top);
+
+            const ImVec2 rows_pos = ImGui::GetCursorScreenPos();
+            const float rows_w = ImGui::GetContentRegionAvail().x;
+            if (last_top > 0) {
+                const ImRect bar(ImVec2(rows_pos.x + rows_w - bar_w, rows_pos.y), ImVec2(rows_pos.x + rows_w, rows_pos.y + table_h));
+                ImGui::ScrollbarEx(bar, ImGui::GetID("##rows_bar"), ImGuiAxis_Y, &app.top_row, page, total_rows, ImDrawFlags_None);
+                app.top_row = std::clamp<ImS64>(app.top_row, 0, last_top);
+            }
             if (ImGui::BeginTable("LogTable", 3,
-                                  ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
-                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
-                                  ImVec2(0.0f, table_h))) {
-                ImGui::TableSetupScrollFreeze(0, 1);
+                                  ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable,
+                                  ImVec2(rows_w - (last_top > 0 ? bar_w + 2.0f : 0.0f), 0.0f))) {
                 ImGui::TableSetupColumn("Pin",     ImGuiTableColumnFlags_WidthFixed, 42.0f);
                 ImGui::TableSetupColumn("Line",    ImGuiTableColumnFlags_WidthFixed, 72.0f);
                 ImGui::TableSetupColumn("Content", ImGuiTableColumnFlags_WidthStretch, 1.0f);
                 ImGui::TableHeadersRow();
 
-                if (app.pending_jump_row >= 0 && app.pending_jump_row < total_rows) {
-                    ImGui::SetScrollY(app.pending_jump_row * ImGui::GetTextLineHeightWithSpacing());
-                    app.pending_jump_row = -1;
-                }
-
-                ImGuiListClipper clipper;
-                clipper.Begin(total_rows);
-                while (clipper.Step()) {
-                    for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const int first_row = static_cast<int>(app.top_row);
+                const int end_row = static_cast<int>(std::min<ImS64>(total_rows, app.top_row + page + 1));
+                float first_y = 0.0f;
+                {
+                    for (int row = first_row; row < end_row; ++row) {
                         const std::size_t line_idx = app.bookmarks_only
                                                          ? bmark_vec[static_cast<std::size_t>(row)]
                                                          : (use_filtered_view
-                                                                ? filt_copy[static_cast<std::size_t>(row)]
+                                                                ? (*filt)[static_cast<std::size_t>(row)]
                                                                 : static_cast<std::size_t>(row));
-                        const std::string line = app.file.read_line(line_idx, 2048);
+                        const std::string line = app.file->read_line(line_idx, 2048);
                         const int rule_idx = hb::log::match_highlight_rule(line, app.rules);
                         const bool is_pinned = app.bookmarks.count(line_idx) > 0;
                         const bool is_sel = app.has_selection && app.selected_line == line_idx;
@@ -503,6 +635,8 @@ int main(int argc, char** argv) {
                         ImGui::PushID(static_cast<int>(line_idx));
 
                         ImGui::TableSetColumnIndex(0);
+                        if (row == first_row) first_y = ImGui::GetCursorScreenPos().y;
+                        else if (row == first_row + 1) app.row_height = std::max(8.0f, ImGui::GetCursorScreenPos().y - first_y);
                         if (hb::ui::compact_button(is_pinned ? "*" : ".")) {
                             if (is_pinned) app.bookmarks.erase(line_idx);
                             else app.bookmarks.insert(line_idx);
@@ -518,21 +652,20 @@ int main(int argc, char** argv) {
                         ImVec4 col = ImGui::GetStyleColorVec4(ImGuiCol_Text);
                         if (rule_idx >= 0) col = rgba_to_vec4(app.rules[static_cast<std::size_t>(rule_idx)].rgba);
                         ImGui::PushStyleColor(ImGuiCol_Text, col);
-                        if (ImGui::Selectable(line.empty() ? " " : line.c_str(), is_sel,
-                                              ImGuiSelectableFlags_SpanAllColumns)) {
+                        // Not as the label: a "##" in the line would hide everything after it.
+                        if (ImGui::Selectable("##line", is_sel, ImGuiSelectableFlags_SpanAllColumns)) {
                             app.select_line(line_idx);
                         }
+                        ImGui::SameLine(0.0f, 0.0f);
+                        ImGui::TextUnformatted(line.data(), line.data() + line.size());
                         ImGui::PopStyleColor();
                         if (f.mono) ImGui::PopFont();
                         ImGui::PopID();
                     }
                 }
-                if (app.scroll_to_bottom) {
-                    ImGui::SetScrollHereY(1.0f);
-                    app.scroll_to_bottom = false;
-                }
                 ImGui::EndTable();
             }
+            ImGui::EndChild();
         }
 
         // Collapsible Bottom Inspector
@@ -574,13 +707,17 @@ int main(int argc, char** argv) {
 
         // Status bar
         ImGui::Separator();
-        if (!app.toast_msg.empty() && ImGui::GetTime() < app.toast_until) {
+        if (opening) {
+            const double part = app.opening_size > 0 ? 100.0 * static_cast<double>(app.open_progress.load()) / static_cast<double>(app.opening_size) : 0.0;
+            ImGui::Text("Opening %s (%s): %.0f%%", hb::path_utf8(app.opening.filename()).c_str(),
+                        format_size(app.opening_size).c_str(), std::min(part, 100.0));
+        } else if (!app.toast_msg.empty() && ImGui::GetTime() < app.toast_until) {
             ImGui::TextColored(hb::ui::accent_fg(hb::ui::kHazardAmber, app.dark_theme), "%s", app.toast_msg.c_str());
-        } else if (app.file.is_open()) {
+        } else if (app.file->is_open()) {
             ImGui::TextDisabled("%s   |   %s   |   %zu lines   |   %zu bookmarks   |   F1 Shortcuts",
-                                hb::path_utf8(app.file.path().filename()).c_str(),
-                                format_size(app.file.file_size()).c_str(),
-                                app.file.line_count(), app.bookmarks.size());
+                                hb::path_utf8(app.file->path().filename()).c_str(),
+                                format_size(app.file->file_size()).c_str(),
+                                app.file->line_count(), app.bookmarks.size());
         } else {
             ImGui::TextDisabled("No file open   |   Read-only non-locking streaming reader   |   F1 Shortcuts");
         }
@@ -599,12 +736,13 @@ int main(int argc, char** argv) {
         SDL_RenderPresent(renderer);
 
         ++frame_counter;
-        if (!screenshot_path.empty() && frame_counter >= 6) {
+        if (!screenshot_path.empty() && frame_counter >= 6 && !app.next_file) {
             hb::ui::save_renderer_png(renderer, std::filesystem::path(screenshot_path));
             running = false;
         }
     }
 
+    app.stop_opening();
     app.join_filter();
     if (screenshot_path.empty()) {
         prefs.set_bool("dark_theme", app.dark_theme);

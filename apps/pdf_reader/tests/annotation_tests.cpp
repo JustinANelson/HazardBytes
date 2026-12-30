@@ -514,6 +514,40 @@ int run_annotation_tests(const std::filesystem::path& src_pdf, const std::filesy
         CHECK(d >= 0 && d < 200);
     }
 
+    // One unreadable page in a file must not end the program when markups are drawn into another page.
+    {
+        const auto broken = tmp / "broken_page.pdf";
+        {
+            std::ofstream out(broken, std::ios::binary);
+            const std::string content = "BT /F1 24 Tf 60 60 Td (Hello) Tj ET";
+            out << "%PDF-1.4\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n"
+                << "2 0 obj\n<</Type/Pages/Kids[3 0 R 6 0 R]/Count 2>>\nendobj\n"
+                << "3 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 5 0 R>>>>/Contents 4 0 R>>\nendobj\n"
+                << "4 0 obj\n<</Length " << content.size() << ">>stream\n" << content << "\nendstream\nendobj\n"
+                << "5 0 obj\n<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>\nendobj\n"
+                << "trailer\n<</Size 6/Root 1 0 R>>\n%%EOF\n"; // page object 6 does not exist
+        }
+        PdfDocument bd;
+        CHECK(bd.open(broken, &err) && bd.page_count() == 2);
+        MarkupItem m{};
+        m.uid = make_markup_uid();
+        m.kind = MarkupKind::Highlight;
+        m.rect = {50, 50, 150, 120};
+        m.color_rgba = 0xFFCC00FF;
+        const std::vector<MarkupItem> one{m};
+        const std::vector<ViewPart> view{{&bd, &one, 0, {0, 0, 300, 300}, 0}};
+        const auto shot = render_view(view, 1.0f);
+        CHECK(shot.width == 300 && shot.height == 300);
+        CHECK(shot.bgra[(static_cast<std::size_t>(300 - 100) * 300 + 140) * 4] < 200); // the highlight is there
+        CHECK(export_view_pdf(view, tmp / "broken_view.pdf", &err));
+        CHECK(bd.export_page_png(0, 1.0f, 0, one, tmp / "broken.png", &err));
+        CHECK(!bd.save_copy(tmp / "broken_flat.pdf", one, &err, true) && err.find("Page 2") != std::string::npos);
+        CHECK(!std::filesystem::exists(tmp / "broken_flat.pdf"));
+        CHECK(bd.save_copy(tmp / "broken_saved.pdf", one, &err));
+        PdfDocument again;
+        CHECK(again.open(tmp / "broken_saved.pdf", &err) && again.saved_markups().size() == 1);
+    }
+
     // A save that cannot be written reports failure.
     CHECK(!doc.save_copy(tmp / "no_such_dir" / "x.pdf", ms, &err));
     CHECK(!std::filesystem::exists(tmp / "annots.pdf.hb-part"));

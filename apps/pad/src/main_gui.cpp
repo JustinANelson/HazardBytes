@@ -400,6 +400,8 @@ int main(int argc, char** argv) {
             toast = "Cannot open " + hb::path_utf8(file.filename()) + ": " + why + ".";
             return;
         }
+        if (file != active_path) editor_cb.cursor_pos = -1; // text is inserted at the end until a place is chosen
+        editor_cb.insert.clear();                           // was meant for the note before
         active_path = file;
         set_editor_text(body);
         std::error_code ec;
@@ -606,6 +608,7 @@ int main(int argc, char** argv) {
                     const auto gone = n.path;
                     const std::string gone_name = n.name;
                     std::string why;
+                    if (active_path == gone && dirty) save_active(true); // the Recycle Bin gets the latest text
                     if (hb::ui::move_to_recycle_bin(gone, &why)) {
                         notes = hb::pad::list_files(data_dir / "notes", ".md");
                         if (active_path == gone) {

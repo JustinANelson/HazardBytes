@@ -5,6 +5,8 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <vector>
 
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
@@ -92,6 +94,69 @@ int main() {
     CHECK(hb::log::filter_lines(lf, "a$", true, true).size() == 3);
     std::cout << "long-line regex: " << std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - started).count() << " ms\n";
+
+    // Started over with exactly the same size
+    const auto write = [&](const std::string& s) { std::ofstream(path, std::ios::binary | std::ios::trunc) << s; };
+    write("first run\n");
+    lf.check_for_updates(trunc);
+    write("other run\n");
+    CHECK(lf.check_for_updates(trunc) && trunc && lf.read_line(0) == "other run");
+    CHECK(!lf.check_for_updates(trunc));
+
+    // Rotated by renaming: the new file of that name is followed
+    std::filesystem::rename(path, tmp / "sample.log.1");
+    CHECK(!lf.check_for_updates(trunc)); // nothing there yet
+    write("other run\nafter rotation\n");
+    CHECK(lf.check_for_updates(trunc) && trunc && lf.line_count() == 2 && lf.read_line(1) == "after rotation");
+
+    // UTF-16 with a byte order mark, as Windows Installer writes it, also while it grows
+    {
+        const auto utf16 = [](std::u16string_view s, bool big) {
+            std::string out;
+            for (const char16_t c : s) {
+                const char lo = static_cast<char>(c & 0xFF), hi = static_cast<char>(c >> 8);
+                out += big ? hi : lo;
+                out += big ? lo : hi;
+            }
+            return out;
+        };
+        for (const bool big : {false, true}) {
+            write(utf16(u"\uFEFFMSI start\r\n\u0A41 Gr\u00F6\u00DFe \U0001F600\r\nReturn value 3", big));
+            hb::log::LogFile w;
+            CHECK(w.open(path, &err) && w.line_count() == 3);
+            CHECK(w.read_line(0) == "MSI start");
+            CHECK(w.read_line(1) == "\xE0\xA9\x81 Gr\xC3\xB6\xC3\x9F" "e \xF0\x9F\x98\x80");
+            CHECK(hb::log::filter_lines(w, "return VALUE 3", false, false) == std::vector<std::size_t>{2});
+            { std::ofstream(path, std::ios::binary | std::ios::app) << utf16(u".\r\nlast", big) << 'x'; } // half a character
+            CHECK(w.check_for_updates(trunc) && !trunc && w.line_count() == 4);
+            CHECK(w.read_line(2) == "Return value 3." && w.read_line(3) == "last");
+        }
+    }
+    write("\xEF\xBB\xBF" "with mark\n\n\nend");
+    CHECK(lf.check_for_updates(trunc) && lf.line_count() == 4 && lf.read_line(0) == "with mark" && lf.read_line(3) == "end");
+
+    // Filtering in the background while the window reads other lines
+    {
+        std::string body;
+        for (int i = 0; i < 60000; ++i) body += "line " + std::to_string(i) + (i % 100 == 0 ? " HIT\n" : " plain text to fill it up\n");
+        write(body);
+        CHECK(lf.check_for_updates(trunc) && lf.line_count() == 60000);
+        std::vector<std::size_t> hits;
+        std::atomic<bool> done{false};
+        std::thread t([&] { hits = hb::log::filter_lines(lf, "HIT", true, false); done = true; });
+        bool right = true;
+        for (std::size_t i = 0; !done || i < 2000; i += 7919) {
+            const std::size_t n = i % 60000;
+            right = right && lf.read_line(n).starts_with("line " + std::to_string(n) + " ");
+        }
+        t.join();
+        CHECK(right && hits.size() == 600 && hits[1] == 100);
+        CHECK(hb::log::filter_lines(lf, "HIT", true, false, nullptr, nullptr, 59901).empty());
+        CHECK(hb::log::filter_lines(lf, "HIT", true, false, nullptr, nullptr, 59900).size() == 1);
+        std::atomic<bool> stop{true};
+        hb::log::LogFile c;
+        CHECK(!c.open(path, &err, &stop) && !c.is_open());
+    }
 
     lf.close();
     std::filesystem::remove_all(tmp, ec);

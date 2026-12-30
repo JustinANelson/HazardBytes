@@ -18,14 +18,23 @@ struct HighlightRule {
     std::uint32_t rgba = 0xEF4444FFu;
 };
 
+// Lines are read from any thread, each with a cache of its own, as long as no thread calls open(), close()
+// or check_for_updates() meanwhile.
 class LogFile {
 public:
+    struct LineCache {
+        std::uint64_t start = 0;
+        std::vector<std::uint8_t> bytes;
+    };
+
     LogFile() = default;
     ~LogFile();
     LogFile(const LogFile&) = delete;
     LogFile& operator=(const LogFile&) = delete;
 
-    bool open(const std::filesystem::path& path, std::string* err = nullptr);
+    // `cancel` stops it early (it then returns false); `progress` receives the number of bytes gone through.
+    bool open(const std::filesystem::path& path, std::string* err = nullptr,
+              const std::atomic<bool>* cancel = nullptr, std::atomic<std::uint64_t>* progress = nullptr);
     void close();
     bool is_open() const;
 
@@ -33,27 +42,33 @@ public:
     std::uint64_t file_size() const { return file_size_; }
     std::size_t line_count() const { return line_offsets_.size(); }
 
-    // Checks if file grew or truncated/rotated; returns true if new lines or reset occurred.
+    // Checks if file grew or truncated/rotated; returns true if new lines or reset occurred. Follows the name:
+    // if the file was renamed and a new one took its place, the new one is read.
     bool check_for_updates(bool& truncated_out);
 
-    // Reads a single line (without trailing CR/LF) using a small sliding read cache.
-    std::string read_line(std::size_t line_idx, std::size_t max_bytes = 32768) const;
+    // Reads a single line (without trailing CR/LF) as UTF-8 using a small sliding read cache.
+    std::string read_line(std::size_t line_idx, std::size_t max_bytes = 32768) const {
+        return read_line(line_idx, max_bytes, cache_);
+    }
+    std::string read_line(std::size_t line_idx, std::size_t max_bytes, LineCache& cache) const;
 
 private:
     std::uint64_t query_disk_size() const;
     bool read_at(std::uint64_t offset, std::uint8_t* dst, std::size_t count, std::size_t& bytes_read) const;
     std::vector<std::uint8_t> read_first_bytes() const;
     std::vector<std::uint8_t> first_bytes_;
-    void index_from(std::uint64_t start_offset, bool reset);
+    void index_from(std::uint64_t start_offset, bool reset,
+                    const std::atomic<bool>* cancel = nullptr, std::atomic<std::uint64_t>* progress = nullptr);
+    bool switch_to_replacement();
 
     std::filesystem::path path_;
     std::uint64_t file_size_ = 0;
     std::uint64_t indexed_bytes_ = 0;
     bool ends_with_newline_ = true;
+    enum class Encoding { Bytes, Utf16Le, Utf16Be } encoding_ = Encoding::Bytes; // Windows Installer logs are UTF-16
     std::vector<std::uint64_t> line_offsets_;
 
-    mutable std::uint64_t cache_start_ = 0;
-    mutable std::vector<std::uint8_t> cache_buf_;
+    mutable LineCache cache_;
 
 #ifdef _WIN32
     void* handle_ = nullptr; // HANDLE
@@ -70,7 +85,8 @@ std::vector<std::size_t> filter_lines(const LogFile& file,
                                       bool case_sensitive,
                                       bool use_regex,
                                       std::atomic<bool>* cancel = nullptr,
-                                      std::string* err = nullptr);
+                                      std::string* err = nullptr,
+                                      std::size_t first_line = 0);
 
 bool try_pretty_print_json(std::string_view line, std::string& pretty_out);
 
